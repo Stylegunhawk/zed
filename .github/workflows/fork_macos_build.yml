@@ -1,6 +1,6 @@
-# Fork-only build: check, test and bundle an unsigned Apple Silicon Zed.app, cross-compiled on GitHub-hosted Intel runners
-# (the free arm64 macOS pool was refusing jobs for capacity).
-# Runs only on the git-graph-panel branch (or by hand), so upstream workflows are untouched.
+# Fork-only CI for the git-graph-panel branch. Upstream workflows are untouched.
+# check + test run on Linux (hosted Linux runners start at once); the Apple Silicon
+# Zed.app is bundled on whichever hosted macOS pool frees up first.
 name: fork_macos_build
 
 on:
@@ -15,51 +15,58 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
   check:
-    runs-on: macos-15-intel
+    runs-on: ubuntu-latest
     timeout-minutes: 180
+    env:
+      CC: clang
+      CXX: clang++
+      CARGO_TARGET_DIR: /mnt/target
     steps:
       - uses: actions/checkout@v4
-      - name: Xcode 26, Metal toolchain and cmake
+      - name: Linux deps, big disk, upstream CI cargo config (-D warnings)
         run: |
-          ls -d /Applications/Xcode*.app
-          xcode=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
-          [ -n "$xcode" ] || { echo "No Xcode 26 on this runner image"; exit 1; }
-          sudo xcode-select -s "$xcode"
-          xcodebuild -version
-          xcodebuild -downloadComponent MetalToolchain || true
-          command -v cmake || brew install cmake
-      - run: rustup show
+          ./script/linux
+          sudo mkdir -p /mnt/target && sudo chown "$USER" /mnt/target
+          mkdir -p ../.cargo && cp .cargo/ci-config.toml ../.cargo/config.toml
+      - run: ./script/check-keymaps
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: check
-      - run: cargo check --locked -p git_ui -p zed
+          shared-key: linux-check
+          workspaces: ". -> /mnt/target"
+      - run: cargo check --locked -p git_ui -p zed --tests
+      - run: df -h / /mnt
 
   test:
-    runs-on: macos-15-intel
-    timeout-minutes: 240
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      CC: clang
+      CXX: clang++
+      CARGO_TARGET_DIR: /mnt/target
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
-      - name: Xcode 26, Metal toolchain and cmake
+      - name: Linux deps and big disk
         run: |
-          ls -d /Applications/Xcode*.app
-          xcode=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
-          [ -n "$xcode" ] || { echo "No Xcode 26 on this runner image"; exit 1; }
-          sudo xcode-select -s "$xcode"
-          xcodebuild -version
-          xcodebuild -downloadComponent MetalToolchain || true
-          command -v cmake || brew install cmake
-      - run: rustup show
+          ./script/linux
+          sudo mkdir -p /mnt/target && sudo chown "$USER" /mnt/target
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: test
+          shared-key: linux-test
+          workspaces: ". -> /mnt/target"
       - run: cargo test --locked -p git_ui -- git_graph
+      - run: df -h / /mnt
 
   bundle:
-    runs-on: macos-15-intel
+    strategy:
+      fail-fast: false
+      matrix:
+        # Both pools queue at once; take the artifact from whichever runs. Intel cross-compiles to arm64.
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 360
     env:
       # Lighter than the upstream release profile so it fits a free hosted runner.
@@ -81,13 +88,13 @@ jobs:
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: bundle
+          shared-key: bundle-${{ matrix.os }}
       - name: Bundle (unsigned, ad-hoc signed)
         run: ./script/bundle-mac aarch64-apple-darwin
       - run: df -h .
       - uses: actions/upload-artifact@v4
         with:
-          name: Zed-aarch64-git-graph-panel
+          name: Zed-aarch64-git-graph-panel-${{ matrix.os }}
           path: target/aarch64-apple-darwin/release/Zed-aarch64.dmg
           if-no-files-found: error
           retention-days: 14
