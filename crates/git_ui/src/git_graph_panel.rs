@@ -94,7 +94,7 @@ impl GitGraphPanel {
             let subscription = cx.subscribe_in(
                 &git_store,
                 window,
-                |this, _git_store, event, window, cx| match event {
+                |this: &mut Self, _git_store, event, window, cx| match event {
                     GitStoreEvent::ActiveRepositoryChanged(_)
                     | GitStoreEvent::RepositoryAdded
                     | GitStoreEvent::RepositoryRemoved(_) => this.sync_repository(window, cx),
