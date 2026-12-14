@@ -1,0 +1,77 @@
+# Fork-only build: check, test and bundle an unsigned Zed.app on GitHub-hosted Apple Silicon runners.
+# Runs only on the git-graph-panel branch (or by hand), so upstream workflows are untouched.
+name: fork_macos_build
+
+on:
+  push:
+    branches: [git-graph-panel]
+  workflow_dispatch:
+
+concurrency:
+  group: fork-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  check:
+    runs-on: macos-26
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Metal toolchain and cmake
+        run: |
+          xcodebuild -downloadComponent MetalToolchain || true
+          command -v cmake || brew install cmake
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: check
+      - run: cargo check --locked -p git_ui -p zed
+
+  test:
+    runs-on: macos-26
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - name: Metal toolchain and cmake
+        run: |
+          xcodebuild -downloadComponent MetalToolchain || true
+          command -v cmake || brew install cmake
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+      - run: cargo test --locked -p git_ui -- git_graph
+
+  bundle:
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      # Lighter than the upstream release profile so it fits a 3-core / 7 GB runner.
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_DEBUG: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Metal toolchain and cmake
+        run: |
+          xcodebuild -downloadComponent MetalToolchain || true
+          command -v cmake || brew install cmake
+          df -h .
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: bundle
+      - name: Bundle (unsigned, ad-hoc signed)
+        run: ./script/bundle-mac aarch64-apple-darwin
+      - run: df -h .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Zed-aarch64-git-graph-panel
+          path: target/aarch64-apple-darwin/release/Zed-aarch64.dmg
+          if-no-files-found: error
+          retention-days: 14
