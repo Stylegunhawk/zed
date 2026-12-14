@@ -18,12 +18,15 @@ env:
 
 jobs:
   check:
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
-      - name: Metal toolchain and cmake
+      - name: Xcode 26, Metal toolchain and cmake
         run: |
+          xcode=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)
+          sudo xcode-select -s "$xcode"
+          xcodebuild -version
           xcodebuild -downloadComponent MetalToolchain || true
           command -v cmake || brew install cmake
       - run: rustup show
@@ -33,12 +36,15 @@ jobs:
       - run: cargo check --locked -p git_ui -p zed
 
   test:
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
-      - name: Metal toolchain and cmake
+      - name: Xcode 26, Metal toolchain and cmake
         run: |
+          xcode=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)
+          sudo xcode-select -s "$xcode"
+          xcodebuild -version
           xcodebuild -downloadComponent MetalToolchain || true
           command -v cmake || brew install cmake
       - run: rustup show
@@ -48,7 +54,7 @@ jobs:
       - run: cargo test --locked -p git_ui -- git_graph
 
   bundle:
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 360
     env:
       # Lighter than the upstream release profile so it fits a 3-core / 7 GB runner.
@@ -57,8 +63,11 @@ jobs:
       CARGO_PROFILE_RELEASE_DEBUG: "false"
     steps:
       - uses: actions/checkout@v4
-      - name: Metal toolchain and cmake
+      - name: Xcode 26, Metal toolchain and cmake
         run: |
+          xcode=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)
+          sudo xcode-select -s "$xcode"
+          xcodebuild -version
           xcodebuild -downloadComponent MetalToolchain || true
           command -v cmake || brew install cmake
           df -h .

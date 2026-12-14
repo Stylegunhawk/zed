@@ -1114,6 +1114,9 @@ pub fn init(cx: &mut App) {
                         move |_: &Open, window, cx| {
                             workspace
                                 .update(cx, |workspace, cx| {
+                                    if crate::git_graph_panel::reveal(workspace, None, window, cx) {
+                                        return;
+                                    }
                                     let Some(repo) =
                                         workspace.project().read(cx).active_repository(cx)
                                     else {
@@ -1140,6 +1143,14 @@ pub fn init(cx: &mut App) {
                         let sha = action.sha.clone();
                         workspace
                             .update(cx, |workspace, cx| {
+                                if crate::git_graph_panel::reveal(
+                                    workspace,
+                                    Some(sha.clone()),
+                                    window,
+                                    cx,
+                                ) {
+                                    return;
+                                }
                                 let Some(repo) = workspace.project().read(cx).active_repository(cx)
                                 else {
                                     return;
@@ -1488,6 +1499,8 @@ pub struct GitGraph {
     changed_files_expanded_dirs: HashMap<RepoPath, bool>,
     pending_select_sha: Option<Oid>,
     nav_history: Option<ItemNavHistory>,
+    /// Set by the Git Graph panel: commit details go below the list instead of beside it.
+    stacked_details: bool,
 }
 
 impl GitGraph {
@@ -1785,6 +1798,7 @@ impl GitGraph {
             changed_files_expanded_dirs: HashMap::default(),
             pending_select_sha: None,
             nav_history: None,
+            stacked_details: false,
         };
 
         this.fetch_initial_graph_data(cx);
@@ -2557,6 +2571,31 @@ impl GitGraph {
         self.select_commit_by_sha(oid, cx);
     }
 
+    pub(crate) fn repo_id(&self) -> RepositoryId {
+        self.repo_id
+    }
+
+    pub(crate) fn selected_sha(&self) -> Option<String> {
+        self.selected_commit_sha.map(|sha| sha.to_string())
+    }
+
+    /// Narrow-panel defaults: hide Date, Author and Commit, and start with the commit metadata collapsed.
+    pub(crate) fn enter_panel_mode(&mut self, cx: &mut Context<Self>) {
+        let hidden = self.column_visibility.as_mut_slice();
+        for column in GRAPH_LAYOUT_TABLE_OFFSET + 1..hidden.len() {
+            hidden[column] = true;
+        }
+        self.commit_details_metadata_collapsed = true;
+        cx.notify();
+    }
+
+    pub(crate) fn set_stacked_details(&mut self, stacked: bool, cx: &mut Context<Self>) {
+        if self.stacked_details != stacked {
+            self.stacked_details = stacked;
+            cx.notify();
+        }
+    }
+
     pub fn set_repo_id(&mut self, repo_id: RepositoryId, cx: &mut Context<Self>) {
         if repo_id != self.repo_id
             && self
@@ -2976,7 +3015,7 @@ impl GitGraph {
             )
             .child(
                 h_flex()
-                    .min_w_64()
+                    .when(!self.stacked_details, |this| this.min_w_64())
                     .gap_1()
                     .child({
                         let focus_handle = self.focus_handle.clone();
@@ -3199,12 +3238,20 @@ impl GitGraph {
             }));
 
         v_flex()
-            .min_w(px(300.))
-            .h_full()
+            .map(|this| {
+                if self.stacked_details {
+                    this.w_full()
+                        .h(relative(0.5))
+                        .flex_none()
+                        .border_t_1()
+                        .border_color(cx.theme().colors().border)
+                } else {
+                    this.min_w(px(300.)).h_full().flex_basis(DefiniteLength::Fraction(
+                        self.commit_details_split_state.read(cx).right_ratio(),
+                    ))
+                }
+            })
             .bg(cx.theme().colors().editor_background)
-            .flex_basis(DefiniteLength::Fraction(
-                self.commit_details_split_state.read(cx).right_ratio(),
-            ))
             .child(
                 v_flex()
                     .relative()
@@ -4479,7 +4526,12 @@ impl Render for GitGraph {
             let table_collapsed = table_fraction <= f32::EPSILON;
             let graph_content_width = self.graph_canvas_content_width();
 
-            h_flex()
+            let content_row = if self.stacked_details {
+                v_flex()
+            } else {
+                h_flex()
+            };
+            content_row
                 .size_full()
                 .child(
                     v_flex()
@@ -4739,8 +4791,10 @@ impl Render for GitGraph {
                 // already applied while dragging.
                 .on_drop::<DraggedSplitHandle>(|_, _, _| {})
                 .when(self.selected_entry_idx.is_some(), |this| {
-                    this.child(self.render_commit_view_resize_handle(window, cx))
-                        .child(self.render_commit_detail_panel(window, cx))
+                    this.when(!self.stacked_details, |this| {
+                        this.child(self.render_commit_view_resize_handle(window, cx))
+                    })
+                    .child(self.render_commit_detail_panel(window, cx))
                 })
         };
 
@@ -6507,6 +6561,63 @@ mod tests {
             assert_eq!(graph.pending_select_sha, None);
             assert_eq!(graph.selected_entry_idx, None);
         });
+    }
+
+    #[gpui::test]
+    async fn test_git_graph_panel_mode(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new("/project"),
+            json!({
+                ".git": {},
+                "file.txt": "content",
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        cx.run_until_parked();
+        let repository = project.read_with(cx, |project, cx| {
+            project
+                .active_repository(cx)
+                .expect("should have a repository")
+        });
+
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace_weak =
+            multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
+        let git_graph = cx.new_window_entity(|window, cx| {
+            GitGraph::new(
+                repository.read(cx).id,
+                project.read(cx).git_store().clone(),
+                workspace_weak,
+                Some(LogSource::All),
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        git_graph.update(cx, |graph, cx| {
+            assert!(!graph.stacked_details);
+            graph.enter_panel_mode(cx);
+            graph.set_stacked_details(true, cx);
+        });
+        git_graph.read_with(&*cx, |graph, _| {
+            // Refs, Graph and Description stay; Date, Author and Commit are hidden.
+            assert_eq!(
+                graph.column_visibility.as_slice(),
+                &[false, false, false, true, true, true]
+            );
+            assert!(graph.commit_details_metadata_collapsed);
+            assert!(graph.stacked_details);
+        });
+
+        git_graph.update(cx, |graph, cx| graph.set_stacked_details(false, cx));
+        git_graph.read_with(&*cx, |graph, _| assert!(!graph.stacked_details));
     }
 
     #[gpui::test]
