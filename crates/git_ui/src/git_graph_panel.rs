@@ -313,7 +313,12 @@ impl Panel for GitGraphPanel {
         true
     }
 
-    fn set_position(&mut self, position: DockPosition, _window: &mut Window, cx: &mut Context<Self>) {
+    fn set_position(
+        &mut self,
+        position: DockPosition,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.position = position;
         if let Some(graph) = &self.graph {
             graph.update(cx, |graph, cx| {
