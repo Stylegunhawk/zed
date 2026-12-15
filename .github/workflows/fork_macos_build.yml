@@ -7,6 +7,11 @@ on:
   push:
     branches: [git-graph-panel]
   workflow_dispatch:
+    inputs:
+      bundle:
+        description: Also build the macOS app
+        type: boolean
+        default: true
 
 concurrency:
   group: fork-macos-${{ github.ref }}
@@ -57,10 +62,12 @@ jobs:
         with:
           shared-key: linux-test
           workspaces: ". -> /mnt/target"
-      - run: cargo test --locked -p git_ui -- git_graph
+      # Whole git_ui suite plus zed's (action namespaces, keymaps, panel wiring).
+      - run: cargo test --locked -p git_ui -p zed
       - run: df -h / /mnt
 
   bundle:
+    if: github.event_name == 'push' || inputs.bundle
     strategy:
       fail-fast: false
       matrix:
