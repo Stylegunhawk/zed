@@ -1358,6 +1358,8 @@ pub struct GitPanel {
     focused_history_entry: Option<usize>,
     active_history_sha: Option<Oid>,
     history_keyboard_nav: bool,
+    /// The Git Graph shown in the History tab, created the first time the tab opens.
+    history_graph: Option<Entity<crate::git_graph::GitGraph>>,
     _commit_message_buffer_subscription: Option<Subscription>,
     _repo_subscriptions: Vec<Subscription>,
     _settings_subscription: Subscription,
@@ -1485,7 +1487,7 @@ impl GitPanel {
     // registration goes through `new_with_serialized_panel` directly. Gate it to
     // the same cfg as `new_test` so the non-test lib build doesn't see it as dead.
     #[cfg(any(test, feature = "test-support"))]
-    fn new(
+    pub(crate) fn new(
         workspace: &mut Workspace,
         window: &mut Window,
         cx: &mut Context<Workspace>,
@@ -1647,7 +1649,13 @@ impl GitPanel {
             let scroll_handle = UniformListScrollHandle::new();
 
             let mut was_ai_enabled = AgentSettings::get_global(cx).enabled(cx);
-            let _settings_subscription = cx.observe_global::<SettingsStore>(move |_, cx| {
+            let _settings_subscription = cx.observe_global::<SettingsStore>(move |this, cx| {
+                // The History tab's graph puts commit details under the list in a side
+                // dock and beside it in the bottom dock.
+                if let Some(graph) = &this.history_graph {
+                    let stacked = GitPanelSettings::get_global(cx).dock != DockPosition::Bottom;
+                    graph.update(cx, |graph, cx| graph.set_stacked_details(stacked, cx));
+                }
                 let is_ai_enabled = AgentSettings::get_global(cx).enabled(cx);
                 if was_ai_enabled != is_ai_enabled {
                     was_ai_enabled = is_ai_enabled;
@@ -1805,6 +1813,7 @@ impl GitPanel {
                 focused_history_entry: None,
                 active_history_sha: None,
                 history_keyboard_nav: false,
+                history_graph: None,
                 _commit_message_buffer_subscription: None,
                 _repo_subscriptions: Vec::new(),
                 _settings_subscription,
@@ -2446,7 +2455,10 @@ impl GitPanel {
             dispatch_context.add("menu");
             match self.active_tab {
                 GitPanelTab::Changes => dispatch_context.add("ChangesList"),
-                GitPanelTab::History => dispatch_context.add("HistoryList"),
+                GitPanelTab::History if self.history_graph.is_none() => {
+                    dispatch_context.add("HistoryList")
+                }
+                GitPanelTab::History => {}
             }
         }
 
@@ -5933,6 +5945,7 @@ impl GitPanel {
         self.preload_commit_history(cx);
         if self.active_tab == GitPanelTab::History {
             self.load_commit_history(cx);
+            self.sync_history_graph(window, cx);
         }
         self.schedule_visible_entries_update(window, cx);
     }
@@ -7951,6 +7964,11 @@ impl GitPanel {
     fn render_history_tab(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex().flex_1().size_full().overflow_hidden().map(|this| {
             let has_repo = self.active_repository.is_some();
+            if has_repo && let Some(graph) = &self.history_graph {
+                return this
+                    .child(self.render_history_graph_header(cx))
+                    .child(div().flex_1().min_h_0().child(graph.clone()));
+            }
             match &self.commit_history {
                 _ if !has_repo => {
                     this.child(Self::render_history_placeholder("No repository found"))
@@ -8128,6 +8146,7 @@ impl GitPanel {
             GitPanelTab::History => {
                 self.cancel_pending_branch_changes();
                 self.load_commit_history(cx);
+                self.sync_history_graph(window, cx);
             }
             GitPanelTab::Changes => {
                 self.set_commit_history(CommitHistory::Loading, cx);
@@ -8135,6 +8154,100 @@ impl GitPanel {
             }
         }
         cx.notify();
+    }
+
+    /// Points the History tab's Git Graph (all branches) at the active repository,
+    /// creating it in the narrow panel layout the first time.
+    fn sync_history_graph(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repo_id) = self
+            .active_repository
+            .as_ref()
+            .map(|repository| repository.read(cx).id)
+        else {
+            return;
+        };
+        if let Some(graph) = &self.history_graph {
+            graph.update(cx, |graph, cx| graph.set_repo_id(repo_id, cx));
+            return;
+        }
+        let git_store = self.project.read(cx).git_store().clone();
+        let workspace = self.workspace.clone();
+        let stacked = GitPanelSettings::get_global(cx).dock != DockPosition::Bottom;
+        self.history_graph = Some(cx.new(|cx| {
+            let mut graph = crate::git_graph::GitGraph::new(
+                repo_id,
+                git_store,
+                workspace,
+                Some(LogSource::All),
+                window,
+                cx,
+            );
+            graph.enter_panel_mode(cx);
+            graph.set_stacked_details(stacked, cx);
+            graph
+        }));
+    }
+
+    /// Switches to the History tab and returns the Git Graph it shows.
+    #[cfg(test)]
+    pub(crate) fn open_history_graph_for_test(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<crate::git_graph::GitGraph>> {
+        self.set_active_tab(GitPanelTab::History, window, cx);
+        self.history_graph.clone()
+    }
+
+    fn render_history_graph_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let branch = self
+            .active_repository
+            .as_ref()
+            .and_then(|repository| repository.read(cx).branch.clone());
+        h_flex()
+            .h_8()
+            .flex_none()
+            .px_2()
+            .gap_1()
+            .justify_between()
+            .border_b_1()
+            .border_color(cx.theme().colors().border)
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        Icon::new(IconName::GitBranch)
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .children(branch.map(|branch| {
+                        Label::new(branch.name().to_string())
+                            .size(LabelSize::Small)
+                            .color(Color::Muted)
+                            .truncate()
+                    })),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap_1()
+                    .children(self.render_remote_button(cx))
+                    .child(
+                        IconButton::new("history-graph-open-in-editor", IconName::Maximize)
+                            .icon_size(IconSize::Small)
+                            .tooltip(|_window, cx| {
+                                Tooltip::for_action(
+                                    "Open Git Graph in Editor",
+                                    &crate::git_graph::Open,
+                                    cx,
+                                )
+                            })
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(crate::git_graph::Open.boxed_clone(), cx)
+                            }),
+                    ),
+            )
     }
 
     fn preload_commit_history(&mut self, cx: &mut Context<Self>) {
