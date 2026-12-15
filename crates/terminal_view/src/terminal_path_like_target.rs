@@ -2,6 +2,7 @@ use super::{HoverTarget, HoveredWord, TerminalView};
 use anyhow::Result;
 use editor::items::open_resolved_target_in_pane;
 use gpui::{Context, Task, TaskExt, WeakEntity, Window};
+use settings::Settings as _;
 use std::path::PathBuf;
 use terminal::PathLikeTarget;
 use workspace::path_link::PathMatching;
@@ -11,7 +12,6 @@ use workspace::path_link::resolve_open_target;
 use workspace::path_link::{
     BackgroundPathChecks, OpenTargetFoundBy, resolve_open_target_with_fs_checks,
 };
-use settings::Settings as _;
 use workspace::{Pane, Workspace, WorkspaceSettings, path_link::OpenTarget};
 
 pub(super) fn hover_path_like_target(
@@ -397,7 +397,11 @@ mod tests {
         set_fork_features(true, false, cx);
         assert_eq!(target_pane(&split_terminal, cx), None);
         set_fork_features(false, true, cx);
-        assert_eq!(target_pane(&split_terminal, cx), None, "the master switch turns it off");
+        assert_eq!(
+            target_pane(&split_terminal, cx),
+            None,
+            "the master switch turns it off"
+        );
         set_fork_features(true, true, cx);
         assert_eq!(target_pane(&split_terminal, cx), Some(editor_pane));
     }

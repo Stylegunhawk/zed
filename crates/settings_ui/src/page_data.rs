@@ -94,14 +94,13 @@ fn fork_features_page() -> SettingsPage {
                     organization_override: None,
                     json_path: Some("fork_features.enabled"),
                     pick: |settings_content| {
-                        settings_content
-                            .fork_features
-                            .as_ref()?
-                            .enabled
-                            .as_ref()
+                        settings_content.fork_features.as_ref()?.enabled.as_ref()
                     },
                     write: |settings_content, value, _| {
-                        settings_content.fork_features.get_or_insert_default().enabled = value;
+                        settings_content
+                            .fork_features
+                            .get_or_insert_default()
+                            .enabled = value;
                     },
                 }),
                 metadata: None,
@@ -109,7 +108,7 @@ fn fork_features_page() -> SettingsPage {
             }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "History Graph",
-                description: "Show the Git Graph in the Git panel's History tab, with refs on each commit, a branch switcher and a graph column that fits its branches.",
+                description: "Show the Git Graph in the Git panel's History tab, with refs on each commit, a branch switcher and a graph column that fits its branches. Needs Enabled on.",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("fork_features.history_graph"),
@@ -132,7 +131,7 @@ fn fork_features_page() -> SettingsPage {
             }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Terminal Opens Files In Editor Pane",
-                description: "Open files clicked in a terminal tab split beside an editor in that editor's pane, not next to the terminal.",
+                description: "Open files clicked in a terminal tab split beside an editor in that editor's pane, not next to the terminal. Needs Enabled on.",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("fork_features.terminal_opens_files_in_editor_pane"),

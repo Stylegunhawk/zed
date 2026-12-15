@@ -1650,29 +1650,30 @@ impl GitPanel {
 
             let mut was_ai_enabled = AgentSettings::get_global(cx).enabled(cx);
             let mut was_history_graph = Self::history_graph_enabled(cx);
-            let _settings_subscription = cx.observe_global_in::<SettingsStore>(window, move |this, window, cx| {
-                let history_graph = Self::history_graph_enabled(cx);
-                if was_history_graph != history_graph {
-                    was_history_graph = history_graph;
-                    if this.active_tab == GitPanelTab::History {
-                        this.refresh_history_tab(window, cx);
-                    } else if !history_graph {
-                        this.history_graph = None;
+            let _settings_subscription =
+                cx.observe_global_in::<SettingsStore>(window, move |this, window, cx| {
+                    let history_graph = Self::history_graph_enabled(cx);
+                    if was_history_graph != history_graph {
+                        was_history_graph = history_graph;
+                        if this.active_tab == GitPanelTab::History {
+                            this.refresh_history_tab(window, cx);
+                        } else if !history_graph {
+                            this.history_graph = None;
+                        }
+                        cx.notify();
                     }
-                    cx.notify();
-                }
-                // The History tab's graph puts commit details under the list in a side
-                // dock and beside it in the bottom dock.
-                if let Some(graph) = &this.history_graph {
-                    let stacked = GitPanelSettings::get_global(cx).dock != DockPosition::Bottom;
-                    graph.update(cx, |graph, cx| graph.set_stacked_details(stacked, cx));
-                }
-                let is_ai_enabled = AgentSettings::get_global(cx).enabled(cx);
-                if was_ai_enabled != is_ai_enabled {
-                    was_ai_enabled = is_ai_enabled;
-                    cx.notify();
-                }
-            });
+                    // The History tab's graph puts commit details under the list in a side
+                    // dock and beside it in the bottom dock.
+                    if let Some(graph) = &this.history_graph {
+                        let stacked = GitPanelSettings::get_global(cx).dock != DockPosition::Bottom;
+                        graph.update(cx, |graph, cx| graph.set_stacked_details(stacked, cx));
+                    }
+                    let is_ai_enabled = AgentSettings::get_global(cx).enabled(cx);
+                    if was_ai_enabled != is_ai_enabled {
+                        was_ai_enabled = is_ai_enabled;
+                        cx.notify();
+                    }
+                });
 
             let registry = LanguageModelRegistry::global(cx);
             cx.subscribe(&registry, |_, _, event, cx| match event {

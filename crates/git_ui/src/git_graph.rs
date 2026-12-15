@@ -1579,17 +1579,21 @@ impl GitGraph {
     ) -> Pixels {
         let min_width = LANE_WIDTH + LEFT_PADDING * 2.0;
         match user_width {
-            Some(width) => {
-                width.clamp(min_width, (layout_width * MAX_USER_GRAPH_COLUMN_SHARE).max(min_width))
-            }
-            None => (LANE_WIDTH * lanes.max(1) as f32 + LEFT_PADDING * 2.0)
-                .clamp(min_width, (layout_width * MAX_AUTO_GRAPH_COLUMN_SHARE).max(min_width)),
+            Some(width) => width.clamp(
+                min_width,
+                (layout_width * MAX_USER_GRAPH_COLUMN_SHARE).max(min_width),
+            ),
+            None => (LANE_WIDTH * lanes.max(1) as f32 + LEFT_PADDING * 2.0).clamp(
+                min_width,
+                (layout_width * MAX_AUTO_GRAPH_COLUMN_SHARE).max(min_width),
+            ),
         }
     }
 
     /// Rewrites the stored column fractions so the graph column renders at its fitted width and
-    /// the other visible columns share the rest in their current proportions. Hidden columns
-    /// and the fractions' total are kept, so the layout code needs no special case.
+    /// the visible columns after it share the rest in their current proportions. Columns before
+    /// it (Refs, when shown), hidden columns and the fractions' total are kept, so the graph's
+    /// left edge stays put while its divider is dragged and the layout needs no special case.
     fn fit_graph_column(&mut self, cx: &mut Context<Self>) {
         if !self.fit_graph_column || !self.is_graph_column_visible() {
             return;
@@ -1623,31 +1627,42 @@ impl GitGraph {
                 .filter(|idx| is_visible(*idx))
                 .map(|idx| fractions[idx])
                 .sum();
-            let others_sum = visible_sum - fractions[GRAPH_COLUMN_INDEX];
-            if visible_sum <= 0.0 || others_sum <= 0.0 {
+            let before_sum: f32 = (0..GRAPH_COLUMN_INDEX)
+                .filter(|idx| is_visible(*idx))
+                .map(|idx| fractions[idx])
+                .sum();
+            let after_sum = visible_sum - before_sum - fractions[GRAPH_COLUMN_INDEX];
+            let graph_fraction = share * visible_sum;
+            let remaining = visible_sum - before_sum - graph_fraction;
+            if after_sum <= 0.0 || remaining <= 0.0 {
                 return;
             }
-            let graph_fraction = share * visible_sum;
             if (fractions[GRAPH_COLUMN_INDEX] - graph_fraction).abs() < 1e-4 {
                 return;
             }
-            let others_scale = (visible_sum - graph_fraction) / others_sum;
-            for idx in 0..fractions.len() {
-                if idx == GRAPH_COLUMN_INDEX {
-                    fractions[idx] = graph_fraction;
-                } else if is_visible(idx) {
-                    fractions[idx] *= others_scale;
+            let after_scale = remaining / after_sum;
+            fractions[GRAPH_COLUMN_INDEX] = graph_fraction;
+            for idx in GRAPH_COLUMN_INDEX + 1..fractions.len() {
+                if is_visible(idx) {
+                    fractions[idx] *= after_scale;
                 }
             }
             let cols = fractions.len();
             state.set_widths(TableRow::from_vec(
-                fractions.into_iter().map(DefiniteLength::Fraction).collect(),
+                fractions
+                    .into_iter()
+                    .map(DefiniteLength::Fraction)
+                    .collect(),
                 cols,
             ));
         });
     }
 
-    fn render_graph_column_resize_handle(&self, left: Pixels, cx: &mut Context<Self>) -> AnyElement {
+    fn render_graph_column_resize_handle(
+        &self,
+        left: Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         div()
             .id("git-graph-column-resize-handle")
             .debug_selector(|| "git-graph-column-resize-handle".into())
@@ -1658,7 +1673,9 @@ impl GitGraph {
             .h_full()
             .cursor_col_resize()
             .block_mouse_except_scroll()
-            .tooltip(Tooltip::text("Drag to resize · Double-click to fit the branches"))
+            .tooltip(Tooltip::text(
+                "Drag to resize · Double-click to fit the branches",
+            ))
             .on_click(cx.listener(|this, event: &ClickEvent, _window, cx| {
                 if event.click_count() >= 2 {
                     this.graph_column_width = None;
@@ -2361,19 +2378,14 @@ impl GitGraph {
                     div()
                         .id(ElementId::NamedInteger("commit-subject".into(), idx as u64))
                         .overflow_hidden()
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .overflow_hidden()
-                                .map(|this| match ref_chips {
-                                    Some(ref_chips) => this
-                                        .child(
-                                            div().flex_1().min_w_0().child(subject_label),
-                                        )
-                                        .child(ref_chips),
-                                    None => this.child(subject_label),
-                                }),
-                        )
+                        .child(h_flex().gap_2().overflow_hidden().map(|this| {
+                            match ref_chips {
+                                Some(ref_chips) => this
+                                    .child(div().flex_1().min_w_0().child(subject_label))
+                                    .child(ref_chips),
+                                None => this.child(subject_label),
+                            }
+                        }))
                         .into_any_element(),
                     column_label(formatted_time.into()),
                     {
@@ -3103,6 +3115,7 @@ impl GitGraph {
             *slot = !*slot;
             // Column visibility is persisted per item, so schedule a workspace serialization.
             cx.emit(ItemEvent::Edit);
+            cx.notify();
         }
     }
 
@@ -3445,9 +3458,11 @@ impl GitGraph {
                         .border_t_1()
                         .border_color(cx.theme().colors().border)
                 } else {
-                    this.min_w(px(300.)).h_full().flex_basis(DefiniteLength::Fraction(
-                        self.commit_details_split_state.read(cx).right_ratio(),
-                    ))
+                    this.min_w(px(300.))
+                        .h_full()
+                        .flex_basis(DefiniteLength::Fraction(
+                            self.commit_details_split_state.read(cx).right_ratio(),
+                        ))
                 }
             })
             .bg(cx.theme().colors().editor_background)
@@ -4992,13 +5007,16 @@ impl Render for GitGraph {
                             let weak = cx.weak_entity();
                             this.child(
                                 gpui::canvas(
-                                    move |bounds, _window, cx| {
+                                    move |bounds, window, cx| {
                                         if known_bounds != Some(bounds) {
                                             weak.update(cx, |this, cx| {
                                                 this.table_layout_bounds = Some(bounds);
                                                 cx.notify();
                                             })
                                             .ok();
+                                            // A notify while drawing schedules no frame, so
+                                            // ask for one to refit to the new width.
+                                            window.request_animation_frame();
                                         }
                                     },
                                     |_, _, _, _| {},
@@ -6894,10 +6912,7 @@ mod tests {
     fn open_history_tab(
         workspace: &Entity<Workspace>,
         cx: &mut gpui::VisualTestContext,
-    ) -> (
-        Entity<crate::git_panel::GitPanel>,
-        Option<Entity<GitGraph>>,
-    ) {
+    ) -> (Entity<crate::git_panel::GitPanel>, Option<Entity<GitGraph>>) {
         let panel = workspace.update_in(cx, crate::git_panel::GitPanel::new);
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.add_panel(panel.clone(), window, cx);
@@ -7049,15 +7064,12 @@ mod tests {
             .center()
     }
 
-    fn drag_with_mouse(
-        from: Point<Pixels>,
-        to: Point<Pixels>,
-        cx: &mut gpui::VisualTestContext,
-    ) {
+    fn drag_with_mouse(from: Point<Pixels>, to: Point<Pixels>, cx: &mut gpui::VisualTestContext) {
         let modifiers = gpui::Modifiers::none();
         cx.simulate_mouse_down(from, MouseButton::Left, modifiers);
         cx.simulate_mouse_move(
-            gpui::point(from.x + px(2.), from.y),
+            // Past gpui's 2px drag threshold, so the drag starts before the real move.
+            gpui::point(from.x + px(4.), from.y),
             MouseButton::Left,
             modifiers,
         );
@@ -7115,16 +7127,36 @@ mod tests {
         let one_lane = LANE_WIDTH + LEFT_PADDING * 2.0;
         let three_lanes = LANE_WIDTH * 3.0 + LEFT_PADDING * 2.0;
         assert_px_eq(fit(3, None, px(1000.)), three_lanes, "fits the lanes");
-        assert_px_eq(fit(0, None, px(1000.)), one_lane, "an empty graph keeps one lane");
-        assert_px_eq(fit(40, None, px(500.)), px(200.), "many lanes take at most 40%");
-        assert_px_eq(fit(3, None, px(60.)), one_lane, "never narrower than one lane");
+        assert_px_eq(
+            fit(0, None, px(1000.)),
+            one_lane,
+            "an empty graph keeps one lane",
+        );
+        assert_px_eq(
+            fit(40, None, px(500.)),
+            px(200.),
+            "many lanes take at most 40%",
+        );
+        assert_px_eq(
+            fit(3, None, px(60.)),
+            one_lane,
+            "never narrower than one lane",
+        );
         assert_px_eq(
             fit(3, Some(px(300.)), px(1000.)),
             px(300.),
             "a dragged width is kept, even wider than the lanes",
         );
-        assert_px_eq(fit(3, Some(px(900.)), px(1000.)), px(750.), "at most 75% when dragged");
-        assert_px_eq(fit(3, Some(px(5.)), px(1000.)), one_lane, "at least one lane when dragged");
+        assert_px_eq(
+            fit(3, Some(px(900.)), px(1000.)),
+            px(750.),
+            "at most 75% when dragged",
+        );
+        assert_px_eq(
+            fit(3, Some(px(5.)), px(1000.)),
+            one_lane,
+            "at least one lane when dragged",
+        );
     }
 
     /// The History tab's graph column fits its lanes and keeps that width as the panel grows,
@@ -7134,7 +7166,10 @@ mod tests {
     async fn test_history_tab_graph_column_width(cx: &mut TestAppContext) {
         let (workspace, panel, graph, cx) = open_branched_history_tab(cx).await;
         let lanes = graph.read_with(&*cx, |graph, _| graph.graph_data.max_lanes);
-        assert!(lanes >= 2, "the test history should have several lanes, got {lanes}");
+        assert!(
+            lanes >= 2,
+            "the test history should have several lanes, got {lanes}"
+        );
         let fitted = |user_width: Option<Pixels>, layout: Bounds<Pixels>| {
             GitGraph::fitted_graph_column_width(lanes, user_width, layout.size.width)
         };
@@ -7148,17 +7183,29 @@ mod tests {
 
         set_git_panel_width(&workspace, &panel, px(900.), cx);
         let (width, wide_layout) = graph_column_width(&graph, cx);
-        assert!(wide_layout.size.width > layout.size.width, "the panel got wider");
-        assert_px_eq(width, auto_width, "a wider panel gives the room to the descriptions");
+        assert!(
+            wide_layout.size.width > layout.size.width,
+            "the panel got wider"
+        );
+        assert_px_eq(
+            width,
+            auto_width,
+            "a wider panel gives the room to the descriptions",
+        );
 
         set_git_panel_width(&workspace, &panel, px(120.), cx);
         let (width, narrow_layout) = graph_column_width(&graph, cx);
-        assert_px_eq(width, fitted(None, narrow_layout), "a narrow panel caps the graph");
+        assert_px_eq(
+            width,
+            fitted(None, narrow_layout),
+            "a narrow panel caps the graph",
+        );
         assert!(width <= auto_width);
 
         // A single click on the divider neither resizes the column nor selects a commit.
         set_git_panel_width(&workspace, &panel, px(600.), cx);
-        cx.simulate_click(graph_column_handle(cx), gpui::Modifiers::none());
+        let handle = graph_column_handle(cx);
+        cx.simulate_click(handle, gpui::Modifiers::none());
         draw_window(cx);
         graph.read_with(&*cx, |graph, _| {
             assert_eq!(graph.selected_entry_idx, None);
@@ -7168,7 +7215,11 @@ mod tests {
         let handle = graph_column_handle(cx);
         drag_with_mouse(handle, gpui::point(handle.x + px(100.), handle.y), cx);
         let (dragged_width, layout) = graph_column_width(&graph, cx);
-        assert_px_eq(dragged_width, auto_width + px(100.), "dragging resizes the graph column");
+        assert_px_eq(
+            dragged_width,
+            auto_width + px(100.),
+            "dragging resizes the graph column",
+        );
         assert_px_eq(
             graph
                 .read_with(&*cx, |graph, _| graph.graph_column_width)
@@ -7185,7 +7236,11 @@ mod tests {
         );
         set_git_panel_width(&workspace, &panel, px(200.), cx);
         let (width, narrow_layout) = graph_column_width(&graph, cx);
-        assert_px_eq(width, fitted(Some(dragged_width), narrow_layout), "a narrow panel caps it");
+        assert_px_eq(
+            width,
+            fitted(Some(dragged_width), narrow_layout),
+            "a narrow panel caps it",
+        );
         set_git_panel_width(&workspace, &panel, px(600.), cx);
         assert_px_eq(
             graph_column_width(&graph, cx).0,
@@ -7210,7 +7265,10 @@ mod tests {
         );
 
         double_click_with_mouse(graph_column_handle(cx), cx);
-        assert_eq!(graph.read_with(&*cx, |graph, _| graph.graph_column_width), None);
+        assert_eq!(
+            graph.read_with(&*cx, |graph, _| graph.graph_column_width),
+            None
+        );
         assert_px_eq(
             graph_column_width(&graph, cx).0,
             auto_width,
@@ -7301,10 +7359,18 @@ mod tests {
             panel.read_with(&*cx, |panel, _| panel.commit_history_shas().len())
         };
         assert_eq!(shown_graph(cx), Some(graph));
-        assert_eq!(plain_list_len(cx), 0, "the plain list isn't loaded behind the graph");
+        assert_eq!(
+            plain_list_len(cx),
+            0,
+            "the plain list isn't loaded behind the graph"
+        );
 
         set_fork_features(true, false, cx);
-        assert_eq!(shown_graph(cx), None, "turning the graph off shows the plain list");
+        assert_eq!(
+            shown_graph(cx),
+            None,
+            "turning the graph off shows the plain list"
+        );
         assert!(plain_list_len(cx) > 0, "the plain list loads");
         assert!(
             cx.debug_bounds("history-branch-selector").is_none(),
@@ -7312,11 +7378,18 @@ mod tests {
         );
 
         set_fork_features(true, true, cx);
-        assert!(shown_graph(cx).is_some(), "turning it back on shows the graph again");
+        assert!(
+            shown_graph(cx).is_some(),
+            "turning it back on shows the graph again"
+        );
         assert_eq!(plain_list_len(cx), 0, "and stops loading the plain list");
 
         set_fork_features(false, true, cx);
-        assert_eq!(shown_graph(cx), None, "the master switch turns every fork feature off");
+        assert_eq!(
+            shown_graph(cx),
+            None,
+            "the master switch turns every fork feature off"
+        );
         assert!(plain_list_len(cx) > 0);
     }
 
@@ -7407,7 +7480,10 @@ mod tests {
             let tab = workspace
                 .active_item_as::<GitGraph>(cx)
                 .expect("Open should add a Git Graph tab");
-            assert_ne!(tab, graph, "the tab is separate from the History tab's graph");
+            assert_ne!(
+                tab, graph,
+                "the tab is separate from the History tab's graph"
+            );
             assert!(!tab.read(cx).stacked_details);
         });
     }
