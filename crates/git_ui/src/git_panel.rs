@@ -2631,7 +2631,10 @@ impl GitPanel {
         cx: &mut Context<Self>,
     ) {
         if self.active_tab == GitPanelTab::History {
-            self.select_previous_history_entry(cx);
+            // With the Git Graph shown, the graph handles these keys itself.
+            if self.history_graph.is_none() {
+                self.select_previous_history_entry(cx);
+            }
             return;
         }
 
@@ -2710,7 +2713,10 @@ impl GitPanel {
 
     fn select_next(&mut self, _: &menu::SelectNext, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_tab == GitPanelTab::History {
-            self.select_next_history_entry(cx);
+            // With the Git Graph shown, the graph handles these keys itself.
+            if self.history_graph.is_none() {
+                self.select_next_history_entry(cx);
+            }
             return;
         }
 
@@ -2967,7 +2973,10 @@ impl GitPanel {
 
     fn open_diff(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_tab == GitPanelTab::History {
-            self.open_selected_history_commit(window, cx);
+            // With the Git Graph shown, the graph handles these keys itself.
+            if self.history_graph.is_none() {
+                self.open_selected_history_commit(window, cx);
+            }
             return;
         }
         if self.selection_target_kind() == Some(SelectionTargetKind::Directory)
