@@ -6620,6 +6620,320 @@ mod tests {
         git_graph.read_with(&*cx, |graph, _| assert!(!graph.stacked_details));
     }
 
+    fn mouse_click(click_count: usize) -> ClickEvent {
+        ClickEvent::Mouse(gpui::MouseClickEvent {
+            down: MouseDownEvent {
+                button: MouseButton::Left,
+                click_count,
+                ..Default::default()
+            },
+            up: gpui::MouseUpEvent {
+                button: MouseButton::Left,
+                click_count,
+                ..Default::default()
+            },
+        })
+    }
+
+    fn add_git_graph_panel(
+        workspace: &Entity<Workspace>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> Entity<crate::git_graph_panel::GitGraphPanel> {
+        // Own key-value store, so the saved dock position never leaks between tests.
+        cx.update(|_, cx| cx.set_global(db::AppDatabase::test_new()));
+        let panel = workspace.update_in(cx, crate::git_graph_panel::GitGraphPanel::new);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_panel(panel.clone(), window, cx);
+        });
+        cx.run_until_parked();
+        panel
+    }
+
+    fn draw_window(cx: &mut gpui::VisualTestContext) {
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+    }
+
+    fn panel_dock_is_open(
+        workspace: &Entity<Workspace>,
+        panel: &Entity<crate::git_graph_panel::GitGraphPanel>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> bool {
+        use workspace::dock::Panel as _;
+        let position = panel.update_in(cx, |panel, window, cx| panel.position(window, cx));
+        workspace.read_with(&*cx, |workspace, cx| {
+            workspace.dock_at_position(position).read(cx).is_open()
+        })
+    }
+
+    /// One repository (like a single-repo project): Open shows the panel, a click shows
+    /// the commit's details, a double click opens the commit in a tab, Open in Editor
+    /// opens the full graph tab at the selected commit, and Open at Commit comes back
+    /// to the panel.
+    #[gpui::test]
+    async fn test_git_graph_panel_single_repository_flow(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let [first, second, third] = [1, 2, 3].map(test_oid);
+        fs.insert_tree(
+            Path::new("/project"),
+            json!({ ".git": {}, "file.txt": "content" }),
+        )
+        .await;
+        set_linear_history(&fs, &[third, second, first]);
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        cx.run_until_parked();
+
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
+        let panel = add_git_graph_panel(&workspace, cx);
+        let graph = panel
+            .read_with(&*cx, |panel, _| panel.graph.clone())
+            .expect("the panel should show the repository's graph");
+        graph.read_with(&*cx, |graph, _| {
+            assert_eq!(
+                graph.column_visibility.as_slice(),
+                &[false, false, false, true, true, true],
+                "the panel hides Date, Author and Commit"
+            );
+        });
+
+        // "git graph: open" (command palette, Git panel button) shows the panel, not a tab.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.active_pane().focus_handle(cx).focus(window, cx);
+        });
+        draw_window(cx);
+        cx.dispatch_action(Open);
+        cx.run_until_parked();
+        draw_window(cx);
+        assert!(
+            panel_dock_is_open(&workspace, &panel, cx),
+            "Open should show the Git Graph panel"
+        );
+        workspace.read_with(&*cx, |workspace, cx| {
+            assert_eq!(workspace.items_of_type::<GitGraph>(cx).count(), 0);
+        });
+        graph.read_with(&*cx, |graph, _| {
+            assert_eq!(graph.graph_data.commits.len(), 3, "all commits are listed");
+        });
+
+        // Single click: selects the commit and loads the details shown under the list.
+        graph.update_in(cx, |graph, window, cx| {
+            graph.handle_entry_click(
+                1,
+                &mouse_click(1),
+                ScrollStrategy::Nearest,
+                None,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        graph.read_with(&*cx, |graph, _| {
+            assert_eq!(selected_row_sha(graph), Some(second));
+            assert_eq!(
+                graph
+                    .selected_commit_message
+                    .as_ref()
+                    .map(|message| message.sha),
+                Some(second),
+                "a click should load the commit details"
+            );
+        });
+
+        // Double click: opens the commit in an editor tab.
+        graph.update_in(cx, |graph, window, cx| {
+            graph.handle_entry_click(
+                0,
+                &mouse_click(2),
+                ScrollStrategy::Nearest,
+                None,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        workspace.read_with(&*cx, |workspace, cx| {
+            assert!(
+                workspace.active_item_as::<CommitView>(cx).is_some(),
+                "a double click should open the commit in a tab"
+            );
+        });
+
+        // Open in Editor (the header's maximize button): full graph tab at the selected commit.
+        panel.update_in(cx, |panel, window, cx| panel.open_in_editor(window, cx));
+        cx.run_until_parked();
+        draw_window(cx);
+        workspace.read_with(&*cx, |workspace, cx| {
+            let tab = workspace
+                .active_item_as::<GitGraph>(cx)
+                .expect("Open in Editor should open a Git Graph tab");
+            assert_eq!(tab.read(cx).selected_sha(), Some(third.to_string()));
+        });
+
+        // Open at Commit (e.g. from a blame or commit view) goes back to the panel.
+        cx.dispatch_action(OpenAtCommit {
+            sha: first.to_string(),
+        });
+        cx.run_until_parked();
+        assert!(panel_dock_is_open(&workspace, &panel, cx));
+        graph.read_with(&*cx, |graph, _| {
+            assert_eq!(selected_row_sha(graph), Some(first));
+        });
+        workspace.read_with(&*cx, |workspace, cx| {
+            assert_eq!(
+                workspace.items_of_type::<GitGraph>(cx).count(),
+                1,
+                "Open at Commit should reuse the panel, not add another tab"
+            );
+        });
+    }
+
+    /// Several repositories under one folder (e.g. a backend and a frontend repo):
+    /// the panel follows whichever repository is active.
+    #[gpui::test]
+    async fn test_git_graph_panel_follows_active_repository(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new("/workspace"),
+            json!({
+                "backend": { ".git": {}, "main.py": "" },
+                "frontend": { ".git": {}, "app.tsx": "" },
+                "notes.md": "",
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [Path::new("/workspace")], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        cx.run_until_parked();
+
+        let repository_at = |path: &str, cx: &mut TestAppContext| {
+            project.read_with(cx, |project, cx| {
+                project
+                    .repositories(cx)
+                    .values()
+                    .find(|repository| {
+                        repository.read(cx).work_directory_abs_path.as_ref() == Path::new(path)
+                    })
+                    .cloned()
+                    .expect("repository should exist")
+            })
+        };
+        let backend = repository_at("/workspace/backend", cx);
+        let frontend = repository_at("/workspace/frontend", cx);
+        backend.update(cx, |repository, cx| repository.set_as_active_repository(cx));
+        cx.run_until_parked();
+
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
+        let panel = add_git_graph_panel(&workspace, cx);
+        let graph = panel
+            .read_with(&*cx, |panel, _| panel.graph.clone())
+            .expect("the panel should show a graph");
+        let backend_id = backend.read_with(&*cx, |repository, _| repository.id);
+        let frontend_id = frontend.read_with(&*cx, |repository, _| repository.id);
+        graph.read_with(&*cx, |graph, _| assert_eq!(graph.repo_id(), backend_id));
+
+        frontend.update(cx, |repository, cx| repository.set_as_active_repository(cx));
+        cx.run_until_parked();
+        graph.read_with(&*cx, |graph, _| assert_eq!(graph.repo_id(), frontend_id));
+        panel.read_with(&*cx, |panel, _| {
+            assert_eq!(
+                panel.graph.as_ref(),
+                Some(&graph),
+                "the panel reuses its graph when the repository changes"
+            );
+        });
+
+        backend.update(cx, |repository, cx| repository.set_as_active_repository(cx));
+        cx.run_until_parked();
+        graph.read_with(&*cx, |graph, _| assert_eq!(graph.repo_id(), backend_id));
+    }
+
+    /// A folder with no Git repository: the panel opens and shows its empty state.
+    #[gpui::test]
+    async fn test_git_graph_panel_without_repository(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(Path::new("/plain"), json!({ "notes.md": "" }))
+            .await;
+        let project = Project::test(fs.clone(), [Path::new("/plain")], cx).await;
+        cx.run_until_parked();
+
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
+        let panel = add_git_graph_panel(&workspace, cx);
+        panel.read_with(&*cx, |panel, _| assert!(panel.graph.is_none()));
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(crate::git_graph_panel::reveal(workspace, None, window, cx));
+        });
+        draw_window(cx);
+        assert!(panel_dock_is_open(&workspace, &panel, cx));
+        // Open in Editor has nothing to open.
+        panel.update_in(cx, |panel, window, cx| panel.open_in_editor(window, cx));
+        cx.run_until_parked();
+        workspace.read_with(&*cx, |workspace, cx| {
+            assert_eq!(workspace.items_of_type::<GitGraph>(cx).count(), 0);
+        });
+    }
+
+    /// Moving the panel between docks: details sit under the list at the sides and
+    /// beside it at the bottom.
+    #[gpui::test]
+    async fn test_git_graph_panel_dock_position(cx: &mut TestAppContext) {
+        use workspace::dock::{DockPosition, Panel as _};
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new("/project"),
+            json!({ ".git": {}, "file.txt": "content" }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        cx.run_until_parked();
+
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
+        let panel = add_git_graph_panel(&workspace, cx);
+        let graph = panel
+            .read_with(&*cx, |panel, _| panel.graph.clone())
+            .expect("the panel should show a graph");
+
+        for (position, stacked, dock) in [
+            (DockPosition::Bottom, false, "bottom"),
+            (DockPosition::Left, true, "left"),
+            (DockPosition::Right, true, "right"),
+        ] {
+            panel.update_in(cx, |panel, window, cx| {
+                panel.set_position(position, window, cx)
+            });
+            cx.run_until_parked();
+            graph.read_with(&*cx, |graph, _| assert_eq!(graph.stacked_details, stacked));
+            workspace.read_with(&*cx, |workspace, cx| {
+                assert!(
+                    workspace
+                        .dock_at_position(position)
+                        .read(cx)
+                        .panel::<crate::git_graph_panel::GitGraphPanel>()
+                        .is_some(),
+                    "the panel should move to the {dock} dock"
+                );
+            });
+        }
+    }
+
     #[gpui::test]
     async fn test_initial_graph_data_propagates_error(cx: &mut TestAppContext) {
         init_test(cx);

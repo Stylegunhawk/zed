@@ -55,7 +55,7 @@ pub(crate) fn reveal(
 pub struct GitGraphPanel {
     workspace: WeakEntity<Workspace>,
     git_store: Entity<GitStore>,
-    graph: Option<Entity<GitGraph>>,
+    pub(crate) graph: Option<Entity<GitGraph>>,
     focus_handle: FocusHandle,
     position: DockPosition,
     remote_menu_handle: PopoverMenuHandle<ContextMenu>,
@@ -72,7 +72,7 @@ impl GitGraphPanel {
         })
     }
 
-    fn new(
+    pub(crate) fn new(
         workspace: &mut Workspace,
         window: &mut Window,
         cx: &mut Context<Workspace>,
@@ -161,7 +161,7 @@ impl GitGraphPanel {
         }
     }
 
-    fn open_in_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_in_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(graph) = &self.graph else {
             return;
         };
