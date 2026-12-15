@@ -336,6 +336,31 @@ pub struct SettingsContent {
     /// Settings for developer-oriented instrumentation tools (profilers,
     /// tracers, etc.) that can be toggled at runtime.
     pub instrumentation: Option<InstrumentationSettingsContent>,
+
+    /// Features added by this unofficial fork of Zed. Turn `enabled` off for stock Zed
+    /// behavior, or turn single features off.
+    pub fork_features: Option<ForkFeaturesSettingsContent>,
+}
+
+/// Features added by this unofficial fork of Zed, each of which can be turned off.
+#[with_fallible_options]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom)]
+pub struct ForkFeaturesSettingsContent {
+    /// Turns every fork feature on or off at once. When off, Zed behaves as stock Zed.
+    ///
+    /// Default: true
+    pub enabled: Option<bool>,
+    /// Show the Git Graph in the Git panel's History tab, with refs on each commit, a branch
+    /// switcher and a graph column that fits its branches. When off, the History tab shows
+    /// Zed's plain commit list.
+    ///
+    /// Default: true
+    pub history_graph: Option<bool>,
+    /// Open files clicked in a terminal tab that sits in a split beside an editor in that
+    /// editor's pane, as a terminal in the dock does. When off, they open next to the terminal.
+    ///
+    /// Default: true
+    pub terminal_opens_files_in_editor_pane: Option<bool>,
 }
 
 /// Configuration for developer-oriented instrumentation tools that collect
@@ -413,7 +438,7 @@ fallible_options::flattened_deserialize!(SettingsContent {
         journal, log, line_indicator_format, language_models, copilot, outline_panel, project_panel,
         node, proxy, reduce_motion, server_url, credentials_url, session, telemetry, terminal,
         title_bar, vim_mode, calls, which_key, vim, modeline_lines, feature_flags,
-        instrumentation,
+        instrumentation, fork_features,
     },
     defaults: {},
 });

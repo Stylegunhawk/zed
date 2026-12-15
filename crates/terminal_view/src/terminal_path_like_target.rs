@@ -161,12 +161,15 @@ fn possibly_open_target(
 /// A terminal tab in a center pane opens files in the most recently used other
 /// center pane (the editor beside or above it), as a terminal in the dock does,
 /// instead of next to itself. `None` keeps the default: the last active center pane,
-/// also used with `reveal_if_open`, which only works when no pane is given.
+/// also used with `reveal_if_open`, which only works when no pane is given, and when the
+/// `fork_features.terminal_opens_files_in_editor_pane` setting is off.
 fn editor_pane_for_terminal(
     workspace: &WeakEntity<Workspace>,
     cx: &Context<TerminalView>,
 ) -> Option<WeakEntity<Pane>> {
-    if WorkspaceSettings::get_global(cx).reveal_if_open {
+    if !settings::ForkFeaturesSettings::get_global(cx).terminal_opens_files_in_editor_pane()
+        || WorkspaceSettings::get_global(cx).reveal_if_open
+    {
         return None;
     }
     let workspace = workspace.upgrade()?;
@@ -301,7 +304,7 @@ mod tests {
     /// not beside itself; a terminal alone in the only pane keeps the default.
     #[gpui::test]
     async fn test_center_terminal_opens_files_in_other_pane(app_cx: &mut TestAppContext) {
-        use gpui::VisualContext as _;
+        use gpui::{UpdateGlobal as _, VisualContext as _};
 
         let fs = app_cx.update(AppState::test).fs.as_fake().clone();
         app_cx.update(|cx| {
@@ -377,6 +380,25 @@ mod tests {
                 cx,
             );
         });
+        assert_eq!(target_pane(&split_terminal, cx), Some(editor_pane.clone()));
+
+        // The `fork_features` settings bring back Zed's own behavior: open next to the terminal.
+        let set_fork_features = |enabled: bool, feature: bool, cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| {
+                settings::SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |content| {
+                        let features = content.fork_features.get_or_insert_default();
+                        features.enabled = Some(enabled);
+                        features.terminal_opens_files_in_editor_pane = Some(feature);
+                    });
+                });
+            });
+        };
+        set_fork_features(true, false, cx);
+        assert_eq!(target_pane(&split_terminal, cx), None);
+        set_fork_features(false, true, cx);
+        assert_eq!(target_pane(&split_terminal, cx), None, "the master switch turns it off");
+        set_fork_features(true, true, cx);
         assert_eq!(target_pane(&split_terminal, cx), Some(editor_pane));
     }
 

@@ -41,7 +41,11 @@ jobs:
         with:
           shared-key: linux-check
           workspaces: ". -> /mnt/target"
-      - run: cargo check --locked -p git_ui -p terminal_view -p zed --tests
+      - run: cargo check --locked -p git_ui -p terminal_view -p settings -p settings_ui -p zed --tests
+      - name: Formatting (prints the diff to apply)
+        if: always()
+        continue-on-error: true
+        run: cargo fmt --all -- --check
       - run: df -h / /mnt
 
   test:
@@ -62,8 +66,8 @@ jobs:
         with:
           shared-key: linux-test
           workspaces: ". -> /mnt/target"
-      # Whole git_ui suite plus zed's (action namespaces, keymaps, panel wiring).
-      - run: cargo test --locked -p git_ui -p terminal_view -p zed
+      # Every crate the fork changes, plus zed's (action namespaces, keymaps, panel wiring).
+      - run: cargo test --locked -p git_ui -p terminal_view -p settings_content -p settings -p settings_ui -p zed
       - run: df -h / /mnt
 
   bundle:

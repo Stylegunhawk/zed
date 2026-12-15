@@ -1,4 +1,5 @@
 mod base_keymap_setting;
+mod fork_features_setting;
 mod content_into_gpui;
 mod editorconfig_store;
 mod granted_write_path;
@@ -32,6 +33,7 @@ use util::asset_str;
 
 pub use ::settings_content::*;
 pub use base_keymap_setting::*;
+pub use fork_features_setting::*;
 pub use content_into_gpui::IntoGpui;
 pub use editorconfig_store::{
     Editorconfig, EditorconfigEvent, EditorconfigProperties, EditorconfigStore,

@@ -79,7 +79,87 @@ pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
         ai_page(cx),
         network_page(),
         developer_page(cx),
+        fork_features_page(),
     ]
+}
+
+fn fork_features_page() -> SettingsPage {
+    fn fork_features_section() -> [SettingsPageItem; 4] {
+        [
+            SettingsPageItem::SectionHeader("Fork Features"),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Enabled",
+                description: "Turn every feature of this unofficial fork on or off. Off gives stock Zed behavior.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("fork_features.enabled"),
+                    pick: |settings_content| {
+                        settings_content
+                            .fork_features
+                            .as_ref()?
+                            .enabled
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content.fork_features.get_or_insert_default().enabled = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "History Graph",
+                description: "Show the Git Graph in the Git panel's History tab, with refs on each commit, a branch switcher and a graph column that fits its branches.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("fork_features.history_graph"),
+                    pick: |settings_content| {
+                        settings_content
+                            .fork_features
+                            .as_ref()?
+                            .history_graph
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .fork_features
+                            .get_or_insert_default()
+                            .history_graph = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Terminal Opens Files In Editor Pane",
+                description: "Open files clicked in a terminal tab split beside an editor in that editor's pane, not next to the terminal.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("fork_features.terminal_opens_files_in_editor_pane"),
+                    pick: |settings_content| {
+                        settings_content
+                            .fork_features
+                            .as_ref()?
+                            .terminal_opens_files_in_editor_pane
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .fork_features
+                            .get_or_insert_default()
+                            .terminal_opens_files_in_editor_pane = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+        ]
+    }
+
+    SettingsPage {
+        title: "Fork Features",
+        items: concat_sections![fork_features_section()],
+    }
 }
 
 fn developer_page(cx: &App) -> SettingsPage {

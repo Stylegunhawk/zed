@@ -1649,7 +1649,18 @@ impl GitPanel {
             let scroll_handle = UniformListScrollHandle::new();
 
             let mut was_ai_enabled = AgentSettings::get_global(cx).enabled(cx);
-            let _settings_subscription = cx.observe_global::<SettingsStore>(move |this, cx| {
+            let mut was_history_graph = Self::history_graph_enabled(cx);
+            let _settings_subscription = cx.observe_global_in::<SettingsStore>(window, move |this, window, cx| {
+                let history_graph = Self::history_graph_enabled(cx);
+                if was_history_graph != history_graph {
+                    was_history_graph = history_graph;
+                    if this.active_tab == GitPanelTab::History {
+                        this.refresh_history_tab(window, cx);
+                    } else if !history_graph {
+                        this.history_graph = None;
+                    }
+                    cx.notify();
+                }
                 // The History tab's graph puts commit details under the list in a side
                 // dock and beside it in the bottom dock.
                 if let Some(graph) = &this.history_graph {
@@ -5951,10 +5962,11 @@ impl GitPanel {
             self.reset_branch_state(window, cx);
         }
         self.reopen_commit_buffer(window, cx);
-        self.preload_commit_history(cx);
+        if !Self::history_graph_enabled(cx) {
+            self.preload_commit_history(cx);
+        }
         if self.active_tab == GitPanelTab::History {
-            self.load_commit_history(cx);
-            self.sync_history_graph(window, cx);
+            self.refresh_history_tab(window, cx);
         }
         self.schedule_visible_entries_update(window, cx);
     }
@@ -8154,8 +8166,7 @@ impl GitPanel {
         match tab {
             GitPanelTab::History => {
                 self.cancel_pending_branch_changes();
-                self.load_commit_history(cx);
-                self.sync_history_graph(window, cx);
+                self.refresh_history_tab(window, cx);
             }
             GitPanelTab::Changes => {
                 self.set_commit_history(CommitHistory::Loading, cx);
@@ -8165,9 +8176,30 @@ impl GitPanel {
         cx.notify();
     }
 
+    fn history_graph_enabled(cx: &App) -> bool {
+        settings::ForkFeaturesSettings::get_global(cx).history_graph()
+    }
+
+    /// Shows the Git Graph, or Zed's plain commit list when the graph is turned off or there
+    /// is no repository. Only the one shown is loaded.
+    fn refresh_history_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_history_graph(window, cx);
+        if self.history_graph.is_none() {
+            self.load_commit_history(cx);
+        } else if !self._repo_subscriptions.is_empty() {
+            // The plain list was shown before the graph was turned on: stop loading it.
+            self._repo_subscriptions.clear();
+            self.set_commit_history(CommitHistory::Loading, cx);
+        }
+    }
+
     /// Points the History tab's Git Graph (all branches) at the active repository,
     /// creating it in the narrow panel layout the first time.
     fn sync_history_graph(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !Self::history_graph_enabled(cx) {
+            self.history_graph = None;
+            return;
+        }
         let Some(repo_id) = self
             .active_repository
             .as_ref()
@@ -8195,6 +8227,11 @@ impl GitPanel {
             graph.set_stacked_details(stacked, cx);
             graph
         }));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn history_graph_for_test(&self) -> Option<Entity<crate::git_graph::GitGraph>> {
+        self.history_graph.clone()
     }
 
     /// Switches to the History tab and returns the Git Graph it shows.
@@ -8231,18 +8268,26 @@ impl GitPanel {
                             .color(Color::Muted),
                     )
                     .children(branch.map(|branch| {
-                        Button::new("history-branch-selector", branch.name().to_string())
-                            .size(ButtonSize::None)
-                            .label_size(LabelSize::Small)
-                            .color(Color::Muted)
-                            .truncate(true)
-                            .tooltip(Tooltip::for_action_title(
-                                "Switch Branch",
-                                &zed_actions::git::Switch,
-                            ))
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(zed_actions::git::Switch.boxed_clone(), cx);
-                            })
+                        div()
+                            .debug_selector(|| "history-branch-selector".into())
+                            .min_w_0()
+                            .child(
+                                Button::new("history-branch-selector", branch.name().to_string())
+                                    .size(ButtonSize::None)
+                                    .label_size(LabelSize::Small)
+                                    .color(Color::Muted)
+                                    .truncate(true)
+                                    .tooltip(Tooltip::for_action_title(
+                                        "Switch Branch",
+                                        &zed_actions::git::Switch,
+                                    ))
+                                    .on_click(|_, window, cx| {
+                                        window.dispatch_action(
+                                            zed_actions::git::Switch.boxed_clone(),
+                                            cx,
+                                        );
+                                    }),
+                            )
                     })),
             )
             .child(
@@ -11096,6 +11141,13 @@ mod tests {
             language_model::init(cx);
             editor::init(cx);
             crate::init(cx);
+            // These tests cover Zed's plain History list; the fork's History graph has its
+            // own tests in `git_graph`.
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.fork_features.get_or_insert_default().history_graph = Some(false);
+                });
+            });
         });
     }
 

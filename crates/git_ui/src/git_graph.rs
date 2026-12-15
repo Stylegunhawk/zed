@@ -76,6 +76,11 @@ const LANE_WIDTH: Pixels = px(18.0);
 const LEFT_PADDING: Pixels = px(12.0);
 const LINE_WIDTH: Pixels = px(2.0);
 const RESIZE_HANDLE_WIDTH: f32 = 8.0;
+/// In the narrow panel layout the graph column fits its lanes, but never takes more than this
+/// share of the width on its own, so descriptions keep room.
+const MAX_AUTO_GRAPH_COLUMN_SHARE: f32 = 0.4;
+/// The most of the width a user can drag the panel layout's graph column to.
+const MAX_USER_GRAPH_COLUMN_SHARE: f32 = 0.75;
 const COPIED_STATE_DURATION: Duration = Duration::from_secs(2);
 const COMMIT_TAG_LIST_WIDTH_IN_REMS: Rems = rems(10.);
 const TREE_INDENT: f32 = 20.0;
@@ -106,6 +111,8 @@ impl CopiedState {
 }
 
 struct DraggedSplitHandle;
+
+struct DraggedGraphColumnHandle;
 
 struct CommitTagPicker {
     picker: Entity<Picker<CommitTagPickerDelegate>>,
@@ -1472,6 +1479,13 @@ pub struct GitGraph {
     hovered_entry_idx: Option<usize>,
     graph_canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     ref_labels_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Set by [`Self::enter_panel_mode`]: the graph column is sized in pixels to fit its lanes
+    /// (or to `graph_column_width`) instead of taking a share of the width.
+    fit_graph_column: bool,
+    /// The graph column width the user dragged to; `None` fits the lanes.
+    graph_column_width: Option<Pixels>,
+    /// Bounds of the commit table, header included, from the last frame.
+    table_layout_bounds: Option<Bounds<Pixels>>,
     log_source: LogSource,
     log_order: LogOrder,
     selected_commit_diff: Option<CommitDiff>,
@@ -1554,6 +1568,108 @@ impl GitGraph {
             .map_or(window.viewport_size().height, |size| size.item.height);
 
         ((viewport_height / row_height).ceil() as usize).min(self.graph_data.commits.len())
+    }
+
+    /// The graph column width in the narrow panel layout: the width the user dragged to, or else
+    /// wide enough for every lane, within limits that keep room for the descriptions.
+    fn fitted_graph_column_width(
+        lanes: usize,
+        user_width: Option<Pixels>,
+        layout_width: Pixels,
+    ) -> Pixels {
+        let min_width = LANE_WIDTH + LEFT_PADDING * 2.0;
+        match user_width {
+            Some(width) => {
+                width.clamp(min_width, (layout_width * MAX_USER_GRAPH_COLUMN_SHARE).max(min_width))
+            }
+            None => (LANE_WIDTH * lanes.max(1) as f32 + LEFT_PADDING * 2.0)
+                .clamp(min_width, (layout_width * MAX_AUTO_GRAPH_COLUMN_SHARE).max(min_width)),
+        }
+    }
+
+    /// Rewrites the stored column fractions so the graph column renders at its fitted width and
+    /// the other visible columns share the rest in their current proportions. Hidden columns
+    /// and the fractions' total are kept, so the layout code needs no special case.
+    fn fit_graph_column(&mut self, cx: &mut Context<Self>) {
+        if !self.fit_graph_column || !self.is_graph_column_visible() {
+            return;
+        }
+        let Some(layout_width) = self
+            .table_layout_bounds
+            .map(|bounds| bounds.size.width)
+            .filter(|width| *width > px(0.))
+        else {
+            return;
+        };
+        let target = Self::fitted_graph_column_width(
+            self.graph_data.max_lanes,
+            self.graph_column_width,
+            layout_width,
+        );
+        let share = (target / layout_width).min(1.0);
+        let hidden = self.column_visibility.clone();
+        self.column_widths.update(cx, |state, _| {
+            let mut fractions: Vec<f32> = state
+                .preview_widths()
+                .as_slice()
+                .iter()
+                .map(|width| match width {
+                    DefiniteLength::Fraction(fraction) => *fraction,
+                    DefiniteLength::Absolute(_) => 0.0,
+                })
+                .collect();
+            let is_visible = |idx: usize| !hidden.get(idx).copied().unwrap_or(false);
+            let visible_sum: f32 = (0..fractions.len())
+                .filter(|idx| is_visible(*idx))
+                .map(|idx| fractions[idx])
+                .sum();
+            let others_sum = visible_sum - fractions[GRAPH_COLUMN_INDEX];
+            if visible_sum <= 0.0 || others_sum <= 0.0 {
+                return;
+            }
+            let graph_fraction = share * visible_sum;
+            if (fractions[GRAPH_COLUMN_INDEX] - graph_fraction).abs() < 1e-4 {
+                return;
+            }
+            let others_scale = (visible_sum - graph_fraction) / others_sum;
+            for idx in 0..fractions.len() {
+                if idx == GRAPH_COLUMN_INDEX {
+                    fractions[idx] = graph_fraction;
+                } else if is_visible(idx) {
+                    fractions[idx] *= others_scale;
+                }
+            }
+            let cols = fractions.len();
+            state.set_widths(TableRow::from_vec(
+                fractions.into_iter().map(DefiniteLength::Fraction).collect(),
+                cols,
+            ));
+        });
+    }
+
+    fn render_graph_column_resize_handle(&self, left: Pixels, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("git-graph-column-resize-handle")
+            .debug_selector(|| "git-graph-column-resize-handle".into())
+            .absolute()
+            .top_0()
+            .left(left - px(RESIZE_HANDLE_WIDTH / 2.0))
+            .w(px(RESIZE_HANDLE_WIDTH))
+            .h_full()
+            .cursor_col_resize()
+            .block_mouse_except_scroll()
+            .tooltip(Tooltip::text("Drag to resize · Double-click to fit the branches"))
+            .on_click(cx.listener(|this, event: &ClickEvent, _window, cx| {
+                if event.click_count() >= 2 {
+                    this.graph_column_width = None;
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }))
+            .on_drag(DraggedGraphColumnHandle, |_, _, _, cx| {
+                cx.new(|_| gpui::Empty)
+            })
+            .into_any_element()
     }
 
     fn graph_canvas_content_width(&self) -> Pixels {
@@ -1772,6 +1888,9 @@ impl GitGraph {
             hovered_entry_idx: None,
             graph_canvas_bounds: Rc::new(Cell::new(None)),
             ref_labels_bounds: Rc::new(Cell::new(None)),
+            fit_graph_column: false,
+            graph_column_width: None,
+            table_layout_bounds: None,
             selected_commit_diff: None,
             selected_commit_diff_stats: None,
             selected_commit_message: None,
@@ -2009,6 +2128,7 @@ impl GitGraph {
             .then(|| self.render_ref_count_chip(hidden_refs, accent_color, commit_idx, cx));
         Some(
             h_flex()
+                .debug_selector(|| format!("git-graph-inline-refs-{commit_idx}"))
                 .flex_none()
                 .max_w(relative(0.6))
                 .min_w_0()
@@ -2651,6 +2771,20 @@ impl GitGraph {
             hidden[column] = true;
         }
         self.commit_details_metadata_collapsed = true;
+        // The graph column gets its own pixel-based resize handle, so the shared divider after
+        // it is drawn without one.
+        self.fit_graph_column = true;
+        let (widths, mut resize_behavior) = {
+            let state = self.column_widths.read(cx);
+            (
+                state.initial_widths().as_slice().to_vec(),
+                state.resize_behavior().as_slice().to_vec(),
+            )
+        };
+        resize_behavior[GRAPH_COLUMN_INDEX] = TableResizeBehavior::None;
+        let cols = widths.len();
+        self.column_widths =
+            cx.new(|_| RedistributableColumnsState::new(cols, widths, resize_behavior));
         cx.notify();
     }
 
@@ -4517,6 +4651,8 @@ impl GitGraph {
 
 impl Render for GitGraph {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.fit_graph_column(cx);
+
         // This happens when we changed branches, we should refresh our search as well
         if let QueryState::Pending(query) = &mut self.search_state.state {
             let query = std::mem::take(query);
@@ -4605,6 +4741,7 @@ impl Render for GitGraph {
                         .size_full()
                         .flex()
                         .flex_col()
+                        .relative()
                         .child(
                             div()
                                 .on_mouse_down(
@@ -4845,6 +4982,52 @@ impl Render for GitGraph {
                                 self.column_widths.clone(),
                                 Some(self.column_visibility.clone()),
                             )
+                        })
+                        .when(self.fit_graph_column, |this| {
+                            let known_bounds = self.table_layout_bounds;
+                            let layout_width = known_bounds
+                                .map(|bounds| bounds.size.width)
+                                .unwrap_or_default();
+                            let graph_left = layout_width * refs_fraction;
+                            let weak = cx.weak_entity();
+                            this.child(
+                                gpui::canvas(
+                                    move |bounds, _window, cx| {
+                                        if known_bounds != Some(bounds) {
+                                            weak.update(cx, |this, cx| {
+                                                this.table_layout_bounds = Some(bounds);
+                                                cx.notify();
+                                            })
+                                            .ok();
+                                        }
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                            .when(graph_visible && !table_collapsed, |this| {
+                                this.child(self.render_graph_column_resize_handle(
+                                    graph_left + layout_width * graph_fraction,
+                                    cx,
+                                ))
+                            })
+                            .on_drag_move::<DraggedGraphColumnHandle>(cx.listener(
+                                move |this, event: &DragMoveEvent<DraggedGraphColumnHandle>, _, cx| {
+                                    let width = event.event.position.x
+                                        - event.bounds.left()
+                                        - graph_left;
+                                    this.graph_column_width = Some(Self::fitted_graph_column_width(
+                                        this.graph_data.max_lanes,
+                                        Some(width),
+                                        event.bounds.size.width,
+                                    ));
+                                    cx.notify();
+                                },
+                            ))
+                            // Registering a drop target ends the drag here; the width was
+                            // already applied while dragging.
+                            .on_drop::<DraggedGraphColumnHandle>(|_, _, _| {})
                         }),
                 )
                 .on_drag_move::<DraggedSplitHandle>(cx.listener(|this, event, window, cx| {
@@ -6738,6 +6921,403 @@ mod tests {
             });
         });
         cx.run_until_parked();
+    }
+
+    /// Three branches off one base, so the graph has several lanes. Rows, newest first:
+    /// 0 `main` (HEAD), 1 `feature-a`, 2 `feature-b`, 3-5 without refs.
+    fn set_branched_history(fs: &FakeFs) {
+        let dot_git = Path::new("/project/.git");
+        let [base, mid, feature_b, feature_a, main_mid, main] = [1, 2, 3, 4, 5, 6].map(test_oid);
+        let commits: [(Oid, Vec<Oid>, Vec<SharedString>); 6] = [
+            (main, vec![main_mid], vec!["HEAD -> main".into()]),
+            (feature_a, vec![mid], vec!["feature-a".into()]),
+            (feature_b, vec![base], vec!["feature-b".into()]),
+            (main_mid, vec![mid], Vec::new()),
+            (mid, vec![base], Vec::new()),
+            (base, Vec::new(), Vec::new()),
+        ];
+        fs.set_graph_commits(
+            dot_git,
+            commits
+                .iter()
+                .map(|(sha, parents, ref_names)| {
+                    Arc::new(InitialGraphCommitData {
+                        sha: *sha,
+                        parents: parents.iter().copied().collect(),
+                        ref_names: ref_names.clone(),
+                    })
+                })
+                .collect(),
+        );
+        fs.set_commit_data(
+            dot_git,
+            commits.iter().map(|(sha, parents, _)| {
+                (
+                    CommitData {
+                        sha: *sha,
+                        parents: parents.iter().copied().collect(),
+                        author_name: "Author".into(),
+                        author_email: "author@example.com".into(),
+                        commit_timestamp: 0,
+                        subject: "Subject".into(),
+                        message: "Message".into(),
+                    },
+                    false,
+                )
+            }),
+        );
+        fs.with_git_state(dot_git, true, |state| {
+            state.refs.insert("HEAD".into(), main.to_string());
+        })
+        .expect("fake repository should exist");
+        fs.set_branch_name(dot_git, Some("main"));
+    }
+
+    /// Opens the History tab on [`set_branched_history`] in a 500px wide Git panel.
+    async fn open_branched_history_tab<'a>(
+        cx: &'a mut TestAppContext,
+    ) -> (
+        Entity<Workspace>,
+        Entity<crate::git_panel::GitPanel>,
+        Entity<GitGraph>,
+        &'a mut gpui::VisualTestContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new("/project"),
+            json!({ ".git": {}, "file.txt": "content" }),
+        )
+        .await;
+        set_branched_history(&fs);
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        cx.run_until_parked();
+
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        cx.simulate_resize(gpui::size(px(1600.), px(900.)));
+        let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
+        let (panel, graph) = open_history_tab(&workspace, cx);
+        let graph = graph.expect("the History tab should show the Git Graph");
+        set_git_panel_width(&workspace, &panel, px(500.), cx);
+        (workspace, panel, graph, cx)
+    }
+
+    fn set_git_panel_width(
+        workspace: &Entity<Workspace>,
+        panel: &Entity<crate::git_panel::GitPanel>,
+        width: Pixels,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        workspace.update(cx, |workspace, cx| {
+            for dock in workspace.all_docks() {
+                dock.update(cx, |dock, cx| {
+                    dock.set_panel_size_state(
+                        panel,
+                        workspace::dock::PanelSizeState {
+                            size: Some(width),
+                            flex: None,
+                        },
+                        cx,
+                    );
+                });
+            }
+        });
+        // One frame lays the panel out at its new width, the next fits the graph column to it.
+        draw_window(cx);
+        draw_window(cx);
+    }
+
+    /// The graph column's width, measured from the table's left edge to its divider.
+    fn graph_column_width(
+        graph: &Entity<GitGraph>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> (Pixels, Bounds<Pixels>) {
+        let layout = graph
+            .read_with(&*cx, |graph, _| graph.table_layout_bounds)
+            .expect("the commit table should be laid out");
+        let handle = cx
+            .debug_bounds("git-graph-column-resize-handle")
+            .expect("the graph column should have a resize handle");
+        (handle.center().x - layout.left(), layout)
+    }
+
+    fn graph_column_handle(cx: &mut gpui::VisualTestContext) -> Point<Pixels> {
+        cx.debug_bounds("git-graph-column-resize-handle")
+            .expect("the graph column should have a resize handle")
+            .center()
+    }
+
+    fn drag_with_mouse(
+        from: Point<Pixels>,
+        to: Point<Pixels>,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        let modifiers = gpui::Modifiers::none();
+        cx.simulate_mouse_down(from, MouseButton::Left, modifiers);
+        cx.simulate_mouse_move(
+            gpui::point(from.x + px(2.), from.y),
+            MouseButton::Left,
+            modifiers,
+        );
+        cx.simulate_mouse_move(to, MouseButton::Left, modifiers);
+        cx.simulate_mouse_up(to, MouseButton::Left, modifiers);
+        draw_window(cx);
+        draw_window(cx);
+    }
+
+    fn double_click_with_mouse(position: Point<Pixels>, cx: &mut gpui::VisualTestContext) {
+        let modifiers = gpui::Modifiers::none();
+        cx.simulate_click(position, modifiers);
+        cx.simulate_event(MouseDownEvent {
+            position,
+            modifiers,
+            button: MouseButton::Left,
+            click_count: 2,
+            first_mouse: false,
+        });
+        cx.simulate_event(gpui::MouseUpEvent {
+            position,
+            modifiers,
+            button: MouseButton::Left,
+            click_count: 2,
+        });
+        draw_window(cx);
+        draw_window(cx);
+    }
+
+    #[track_caller]
+    fn assert_px_eq(actual: Pixels, expected: Pixels, message: &str) {
+        assert!(
+            (actual - expected).abs() < px(1.),
+            "{message}: got {actual:?}, expected {expected:?}"
+        );
+    }
+
+    fn set_fork_features(enabled: bool, history_graph: bool, cx: &mut gpui::VisualTestContext) {
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |content| {
+                    let features = content.fork_features.get_or_insert_default();
+                    features.enabled = Some(enabled);
+                    features.history_graph = Some(history_graph);
+                });
+            });
+        });
+        cx.run_until_parked();
+        draw_window(cx);
+    }
+
+    #[test]
+    fn test_fitted_graph_column_width() {
+        let fit = GitGraph::fitted_graph_column_width;
+        let one_lane = LANE_WIDTH + LEFT_PADDING * 2.0;
+        let three_lanes = LANE_WIDTH * 3.0 + LEFT_PADDING * 2.0;
+        assert_px_eq(fit(3, None, px(1000.)), three_lanes, "fits the lanes");
+        assert_px_eq(fit(0, None, px(1000.)), one_lane, "an empty graph keeps one lane");
+        assert_px_eq(fit(40, None, px(500.)), px(200.), "many lanes take at most 40%");
+        assert_px_eq(fit(3, None, px(60.)), one_lane, "never narrower than one lane");
+        assert_px_eq(
+            fit(3, Some(px(300.)), px(1000.)),
+            px(300.),
+            "a dragged width is kept, even wider than the lanes",
+        );
+        assert_px_eq(fit(3, Some(px(900.)), px(1000.)), px(750.), "at most 75% when dragged");
+        assert_px_eq(fit(3, Some(px(5.)), px(1000.)), one_lane, "at least one lane when dragged");
+    }
+
+    /// The History tab's graph column fits its lanes and keeps that width as the panel grows,
+    /// shrinks with a narrow panel, follows a drag of its divider within limits, keeps a
+    /// dragged width when the panel is resized, and fits the lanes again on a double-click.
+    #[gpui::test]
+    async fn test_history_tab_graph_column_width(cx: &mut TestAppContext) {
+        let (workspace, panel, graph, cx) = open_branched_history_tab(cx).await;
+        let lanes = graph.read_with(&*cx, |graph, _| graph.graph_data.max_lanes);
+        assert!(lanes >= 2, "the test history should have several lanes, got {lanes}");
+        let fitted = |user_width: Option<Pixels>, layout: Bounds<Pixels>| {
+            GitGraph::fitted_graph_column_width(lanes, user_width, layout.size.width)
+        };
+
+        let (auto_width, layout) = graph_column_width(&graph, cx);
+        assert_px_eq(
+            auto_width,
+            LANE_WIDTH * lanes as f32 + LEFT_PADDING * 2.0,
+            "the graph column fits its lanes",
+        );
+
+        set_git_panel_width(&workspace, &panel, px(900.), cx);
+        let (width, wide_layout) = graph_column_width(&graph, cx);
+        assert!(wide_layout.size.width > layout.size.width, "the panel got wider");
+        assert_px_eq(width, auto_width, "a wider panel gives the room to the descriptions");
+
+        set_git_panel_width(&workspace, &panel, px(120.), cx);
+        let (width, narrow_layout) = graph_column_width(&graph, cx);
+        assert_px_eq(width, fitted(None, narrow_layout), "a narrow panel caps the graph");
+        assert!(width <= auto_width);
+
+        // A single click on the divider neither resizes the column nor selects a commit.
+        set_git_panel_width(&workspace, &panel, px(600.), cx);
+        cx.simulate_click(graph_column_handle(cx), gpui::Modifiers::none());
+        draw_window(cx);
+        graph.read_with(&*cx, |graph, _| {
+            assert_eq!(graph.selected_entry_idx, None);
+            assert_eq!(graph.graph_column_width, None);
+        });
+
+        let handle = graph_column_handle(cx);
+        drag_with_mouse(handle, gpui::point(handle.x + px(100.), handle.y), cx);
+        let (dragged_width, layout) = graph_column_width(&graph, cx);
+        assert_px_eq(dragged_width, auto_width + px(100.), "dragging resizes the graph column");
+        assert_px_eq(
+            graph
+                .read_with(&*cx, |graph, _| graph.graph_column_width)
+                .expect("the dragged width is kept"),
+            dragged_width,
+            "the dragged width is stored",
+        );
+
+        set_git_panel_width(&workspace, &panel, px(900.), cx);
+        assert_px_eq(
+            graph_column_width(&graph, cx).0,
+            dragged_width,
+            "a dragged width stays when the panel grows",
+        );
+        set_git_panel_width(&workspace, &panel, px(200.), cx);
+        let (width, narrow_layout) = graph_column_width(&graph, cx);
+        assert_px_eq(width, fitted(Some(dragged_width), narrow_layout), "a narrow panel caps it");
+        set_git_panel_width(&workspace, &panel, px(600.), cx);
+        assert_px_eq(
+            graph_column_width(&graph, cx).0,
+            dragged_width,
+            "the dragged width comes back when the panel does",
+        );
+
+        let handle = graph_column_handle(cx);
+        drag_with_mouse(handle, gpui::point(handle.x + px(3000.), handle.y), cx);
+        assert_px_eq(
+            graph_column_width(&graph, cx).0,
+            layout.size.width * MAX_USER_GRAPH_COLUMN_SHARE,
+            "a drag past the limit stops at it",
+        );
+
+        let handle = graph_column_handle(cx);
+        drag_with_mouse(handle, gpui::point(layout.left() - px(500.), handle.y), cx);
+        assert_px_eq(
+            graph_column_width(&graph, cx).0,
+            LANE_WIDTH + LEFT_PADDING * 2.0,
+            "a drag past the left edge keeps one lane",
+        );
+
+        double_click_with_mouse(graph_column_handle(cx), cx);
+        assert_eq!(graph.read_with(&*cx, |graph, _| graph.graph_column_width), None);
+        assert_px_eq(
+            graph_column_width(&graph, cx).0,
+            auto_width,
+            "a double-click fits the lanes again",
+        );
+    }
+
+    /// In the History tab a commit's refs sit at the end of its description, clear of the
+    /// graph, clicking one selects its commit, and showing the Refs column moves them there.
+    #[gpui::test]
+    async fn test_history_tab_inline_refs(cx: &mut TestAppContext) {
+        let (workspace, panel, graph, cx) = open_branched_history_tab(cx).await;
+
+        for panel_width in [px(500.), px(160.)] {
+            set_git_panel_width(&workspace, &panel, panel_width, cx);
+            let (graph_width, layout) = graph_column_width(&graph, cx);
+            let refs = cx
+                .debug_bounds("git-graph-inline-refs-0")
+                .expect("refs show at the end of the description");
+            assert!(
+                refs.left() >= layout.left() + graph_width,
+                "refs never overlap the graph ({panel_width:?} panel)"
+            );
+            assert!(
+                refs.right() <= layout.right() + px(1.),
+                "refs stay inside the table ({panel_width:?} panel)"
+            );
+        }
+        assert!(
+            cx.debug_bounds("git-graph-inline-refs-3").is_none(),
+            "a commit without refs shows none"
+        );
+
+        set_git_panel_width(&workspace, &panel, px(500.), cx);
+        let feature_ref = cx
+            .debug_bounds("git-graph-inline-refs-1")
+            .expect("the feature branch shows its ref")
+            .center();
+        cx.simulate_click(feature_ref, gpui::Modifiers::none());
+        cx.run_until_parked();
+        draw_window(cx);
+        assert_eq!(
+            graph.read_with(&*cx, |graph, _| graph.selected_entry_idx),
+            Some(1),
+            "clicking a ref selects its commit"
+        );
+
+        graph.update(cx, |graph, cx| {
+            graph.toggle_column_visibility(REFS_COLUMN_INDEX, cx)
+        });
+        draw_window(cx);
+        draw_window(cx);
+        assert!(
+            cx.debug_bounds("git-graph-inline-refs-0").is_none(),
+            "with the Refs column shown, the description has no refs"
+        );
+    }
+
+    /// Clicking the branch name in the History tab's header opens the branch switcher.
+    #[gpui::test]
+    async fn test_history_tab_branch_button_opens_branch_switcher(cx: &mut TestAppContext) {
+        let (workspace, _panel, _graph, cx) = open_branched_history_tab(cx).await;
+        let branch_button = cx
+            .debug_bounds("history-branch-selector")
+            .expect("the header shows the current branch")
+            .center();
+        cx.simulate_click(branch_button, gpui::Modifiers::none());
+        cx.run_until_parked();
+        workspace.read_with(&*cx, |workspace, cx| {
+            assert!(
+                workspace
+                    .active_modal::<crate::git_picker::GitPicker>(cx)
+                    .is_some(),
+                "the branch switcher should open"
+            );
+        });
+    }
+
+    /// The `fork_features` settings switch the History tab between the Git Graph and Zed's
+    /// plain commit list while it is open, and only the one shown is loaded.
+    #[gpui::test]
+    async fn test_history_tab_follows_fork_features_setting(cx: &mut TestAppContext) {
+        let (_workspace, panel, graph, cx) = open_branched_history_tab(cx).await;
+        let shown_graph = |cx: &mut gpui::VisualTestContext| {
+            panel.read_with(&*cx, |panel, _| panel.history_graph_for_test())
+        };
+        let plain_list_len = |cx: &mut gpui::VisualTestContext| {
+            panel.read_with(&*cx, |panel, _| panel.commit_history_shas().len())
+        };
+        assert_eq!(shown_graph(cx), Some(graph));
+        assert_eq!(plain_list_len(cx), 0, "the plain list isn't loaded behind the graph");
+
+        set_fork_features(true, false, cx);
+        assert_eq!(shown_graph(cx), None, "turning the graph off shows the plain list");
+        assert!(plain_list_len(cx) > 0, "the plain list loads");
+        assert!(
+            cx.debug_bounds("history-branch-selector").is_none(),
+            "the graph's header goes with it"
+        );
+
+        set_fork_features(true, true, cx);
+        assert!(shown_graph(cx).is_some(), "turning it back on shows the graph again");
+        assert_eq!(plain_list_len(cx), 0, "and stops loading the plain list");
+
+        set_fork_features(false, true, cx);
+        assert_eq!(shown_graph(cx), None, "the master switch turns every fork feature off");
+        assert!(plain_list_len(cx) > 0);
     }
 
     /// One repository: the History tab shows the narrow graph of all branches, a click

@@ -3080,6 +3080,20 @@
   // Example: {"log": {"client": "warn"}}
   "log": {},
 
+  // Features added by this unofficial fork of Zed. Set "enabled" to false for
+  // stock Zed behavior, or turn single features off.
+  "fork_features": {
+    // Turns every fork feature on or off at once.
+    "enabled": true,
+    // Show the Git Graph in the Git panel's History tab, with refs on each
+    // commit, a branch switcher and a graph column that fits its branches.
+    // When off, the History tab shows Zed's plain commit list.
+    "history_graph": true,
+    // Open files clicked in a terminal tab that sits in a split beside an
+    // editor in that editor's pane. When off, they open next to the terminal.
+    "terminal_opens_files_in_editor_pane": true,
+  },
+
   // Configuration for developer-oriented instrumentation tools that can be
   // toggled at runtime.
   "instrumentation": {
