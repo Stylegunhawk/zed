@@ -2225,10 +2225,9 @@ impl GitGraph {
 
                 let ref_chips = if inline_refs {
                     let accent_color = accent_colors.color_for_index(commit.color_idx as u32);
-                    let ref_names = commit.data.ref_names.clone();
                     self.render_inline_ref_chips(
                         idx,
-                        &ref_names,
+                        &commit.data.ref_names,
                         &head_branch_name,
                         accent_color,
                         chip_background,

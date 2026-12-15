@@ -8234,6 +8234,7 @@ impl GitPanel {
                         Button::new("history-branch-selector", branch.name().to_string())
                             .size(ButtonSize::None)
                             .label_size(LabelSize::Small)
+                            .color(Color::Muted)
                             .truncate(true)
                             .tooltip(Tooltip::for_action_title(
                                 "Switch Branch",

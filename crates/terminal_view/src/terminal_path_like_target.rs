@@ -11,7 +11,8 @@ use workspace::path_link::resolve_open_target;
 use workspace::path_link::{
     BackgroundPathChecks, OpenTargetFoundBy, resolve_open_target_with_fs_checks,
 };
-use workspace::{Pane, Workspace, path_link::OpenTarget};
+use settings::Settings as _;
+use workspace::{Pane, Workspace, WorkspaceSettings, path_link::OpenTarget};
 
 pub(super) fn hover_path_like_target(
     workspace: &WeakEntity<Workspace>,
@@ -159,11 +160,15 @@ fn possibly_open_target(
 
 /// A terminal tab in a center pane opens files in the most recently used other
 /// center pane (the editor beside or above it), as a terminal in the dock does,
-/// instead of next to itself. `None` keeps the default: the last active center pane.
+/// instead of next to itself. `None` keeps the default: the last active center pane,
+/// also used with `reveal_if_open`, which only works when no pane is given.
 fn editor_pane_for_terminal(
     workspace: &WeakEntity<Workspace>,
     cx: &Context<TerminalView>,
 ) -> Option<WeakEntity<Pane>> {
+    if WorkspaceSettings::get_global(cx).reveal_if_open {
+        return None;
+    }
     let workspace = workspace.upgrade()?;
     let workspace = workspace.read(cx);
     let terminal_pane = workspace.pane_for(&cx.entity())?;
