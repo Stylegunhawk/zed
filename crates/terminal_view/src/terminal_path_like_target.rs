@@ -1,6 +1,6 @@
 use super::{HoverTarget, HoveredWord, TerminalView};
 use anyhow::Result;
-use editor::items::open_resolved_target;
+use editor::items::open_resolved_target_in_pane;
 use gpui::{Context, Task, TaskExt, WeakEntity, Window};
 use std::path::PathBuf;
 use terminal::PathLikeTarget;
@@ -11,7 +11,7 @@ use workspace::path_link::resolve_open_target;
 use workspace::path_link::{
     BackgroundPathChecks, OpenTargetFoundBy, resolve_open_target_with_fs_checks,
 };
-use workspace::{Workspace, path_link::OpenTarget};
+use workspace::{Pane, Workspace, path_link::OpenTarget};
 
 pub(super) fn hover_path_like_target(
     workspace: &WeakEntity<Workspace>,
@@ -118,6 +118,7 @@ fn possibly_open_target(
     if terminal_view.hover.is_none() {
         return Task::ready(Ok(None));
     }
+    let editor_pane = editor_pane_for_terminal(workspace, cx);
     let workspace = workspace.clone();
     let path_like_target = path_like_target.clone();
     cx.spawn_in(window, async move |terminal_view, cx| {
@@ -150,9 +151,37 @@ fn possibly_open_target(
             return Ok(None);
         };
 
-        let opened = open_resolved_target(&workspace, &open_target, cx).await?;
+        let opened =
+            open_resolved_target_in_pane(&workspace, &open_target, editor_pane, cx).await?;
         Ok(opened.then_some(open_target))
     })
+}
+
+/// A terminal tab in a center pane opens files in the most recently used other
+/// center pane (the editor beside or above it), as a terminal in the dock does,
+/// instead of next to itself. `None` keeps the default: the last active center pane.
+fn editor_pane_for_terminal(
+    workspace: &WeakEntity<Workspace>,
+    cx: &Context<TerminalView>,
+) -> Option<WeakEntity<Pane>> {
+    let workspace = workspace.upgrade()?;
+    let workspace = workspace.read(cx);
+    let terminal_pane = workspace.pane_for(&cx.entity())?;
+    if !workspace.panes().contains(&terminal_pane) {
+        return None;
+    }
+    workspace
+        .panes()
+        .iter()
+        .filter(|pane| **pane != terminal_pane)
+        .max_by_key(|pane| {
+            pane.read(cx)
+                .activation_history()
+                .iter()
+                .map(|entry| entry.timestamp)
+                .max()
+        })
+        .map(|pane| pane.downgrade())
 }
 
 #[cfg(test)]
@@ -261,6 +290,89 @@ mod tests {
 
             (hover_target, open_target)
         }
+    }
+
+    /// A terminal tab in a split below an editor opens files in the editor's pane,
+    /// not beside itself; a terminal alone in the only pane keeps the default.
+    #[gpui::test]
+    async fn test_center_terminal_opens_files_in_other_pane(app_cx: &mut TestAppContext) {
+        use gpui::VisualContext as _;
+
+        let fs = app_cx.update(AppState::test).fs.as_fake().clone();
+        app_cx.update(|cx| {
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        fs.insert_tree(path!("/root"), json!({ "a.txt": "" })).await;
+        let project = Project::test(fs.clone(), [Path::new(path!("/root"))], app_cx).await;
+        let (multi_workspace, cx) = app_cx
+            .add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let editor_pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+
+        let new_terminal_view = |cx: &mut gpui::VisualTestContext| {
+            let terminal = cx.new(|cx| {
+                TerminalBuilder::new_display_only(
+                    CursorShape::default(),
+                    AlternateScroll::On,
+                    None,
+                    0,
+                    cx.background_executor(),
+                    PathStyle::local(),
+                )
+                .subscribe(cx)
+            });
+            cx.new_window_entity(|window, cx| {
+                TerminalView::new(
+                    terminal,
+                    workspace.downgrade(),
+                    None,
+                    project.downgrade(),
+                    window,
+                    cx,
+                )
+            })
+        };
+        let target_pane = |terminal_view: &gpui::Entity<TerminalView>,
+                           cx: &mut gpui::VisualTestContext| {
+            terminal_view
+                .update(cx, |_, cx| {
+                    editor_pane_for_terminal(&workspace.downgrade(), cx)
+                })
+                .and_then(|pane| pane.upgrade())
+        };
+
+        let lone_terminal = new_terminal_view(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(
+                Box::new(lone_terminal.clone()),
+                None,
+                true,
+                window,
+                cx,
+            );
+        });
+        assert_eq!(target_pane(&lone_terminal, cx), None);
+
+        let split_terminal = new_terminal_view(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let terminal_pane = workspace.split_pane(
+                editor_pane.clone(),
+                workspace::SplitDirection::Down,
+                window,
+                cx,
+            );
+            workspace.add_item(
+                terminal_pane,
+                Box::new(split_terminal.clone()),
+                None,
+                true,
+                true,
+                window,
+                cx,
+            );
+        });
+        assert_eq!(target_pane(&split_terminal, cx), Some(editor_pane));
     }
 
     async fn test_path_like_simple(

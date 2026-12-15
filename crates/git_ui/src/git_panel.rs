@@ -8231,10 +8231,17 @@ impl GitPanel {
                             .color(Color::Muted),
                     )
                     .children(branch.map(|branch| {
-                        Label::new(branch.name().to_string())
-                            .size(LabelSize::Small)
-                            .color(Color::Muted)
-                            .truncate()
+                        Button::new("history-branch-selector", branch.name().to_string())
+                            .size(ButtonSize::None)
+                            .label_size(LabelSize::Small)
+                            .truncate(true)
+                            .tooltip(Tooltip::for_action_title(
+                                "Switch Branch",
+                                &zed_actions::git::Switch,
+                            ))
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(zed_actions::git::Switch.boxed_clone(), cx);
+                            })
                     })),
             )
             .child(

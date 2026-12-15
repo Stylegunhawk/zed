@@ -41,7 +41,7 @@ jobs:
         with:
           shared-key: linux-check
           workspaces: ". -> /mnt/target"
-      - run: cargo check --locked -p git_ui -p zed --tests
+      - run: cargo check --locked -p git_ui -p terminal_view -p zed --tests
       - run: df -h / /mnt
 
   test:
@@ -63,7 +63,7 @@ jobs:
           shared-key: linux-test
           workspaces: ". -> /mnt/target"
       # Whole git_ui suite plus zed's (action namespaces, keymaps, panel wiring).
-      - run: cargo test --locked -p git_ui -p zed
+      - run: cargo test --locked -p git_ui -p terminal_view -p zed
       - run: df -h / /mnt
 
   bundle:

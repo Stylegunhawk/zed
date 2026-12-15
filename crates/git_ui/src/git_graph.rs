@@ -1982,6 +1982,50 @@ impl GitGraph {
             .into_any_element()
     }
 
+    /// A commit's refs at the end of its description: the checked-out branch (or the
+    /// first ref) plus a "+N" chip for the rest, as in the Refs column.
+    fn render_inline_ref_chips(
+        &self,
+        commit_idx: usize,
+        ref_names: &[SharedString],
+        head_branch_name: &Option<SharedString>,
+        accent_color: gpui::Hsla,
+        background: gpui::Hsla,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (primary_name, is_head) = match ref_names
+            .iter()
+            .find(|name| Self::is_head_ref(name.as_ref(), head_branch_name))
+        {
+            Some(head_ref) => (head_ref.clone(), true),
+            None => (ref_names.first()?.clone(), false),
+        };
+        let hidden_refs = ref_names
+            .iter()
+            .filter(|name| *name != &primary_name)
+            .cloned()
+            .collect::<Vec<_>>();
+        let count_chip = (!hidden_refs.is_empty())
+            .then(|| self.render_ref_count_chip(hidden_refs, accent_color, commit_idx, cx));
+        Some(
+            h_flex()
+                .flex_none()
+                .max_w(relative(0.6))
+                .min_w_0()
+                .gap_1()
+                .child(self.render_ref_chip(
+                    primary_name,
+                    accent_color,
+                    is_head,
+                    commit_idx,
+                    background,
+                    cx,
+                ))
+                .children(count_chip)
+                .into_any_element(),
+        )
+    }
+
     fn render_ref_count_chip(
         &self,
         hidden_refs: Vec<SharedString>,
@@ -2082,6 +2126,18 @@ impl GitGraph {
             });
         }
 
+        // With the Refs column hidden (the narrow panel layout), a commit's refs are shown
+        // at the end of its description instead, like VS Code's graph.
+        let inline_refs = !self.is_path_history() && !self.is_refs_column_visible();
+        let head_branch_name: Option<SharedString> = repository.as_ref().and_then(|repo| {
+            repo.read(cx)
+                .branch
+                .as_ref()
+                .map(|branch| SharedString::from(branch.name().to_string()))
+        });
+        let accent_colors = cx.theme().accents().clone();
+        let chip_background = cx.theme().colors().editor_background;
+
         range
             .map(|idx| {
                 let Some((commit, repository)) =
@@ -2167,11 +2223,38 @@ impl GitGraph {
                     column_label(subject)
                 };
 
+                let ref_chips = if inline_refs {
+                    let accent_color = accent_colors.color_for_index(commit.color_idx as u32);
+                    let ref_names = commit.data.ref_names.clone();
+                    self.render_inline_ref_chips(
+                        idx,
+                        &ref_names,
+                        &head_branch_name,
+                        accent_color,
+                        chip_background,
+                        cx,
+                    )
+                } else {
+                    None
+                };
+
                 vec![
                     div()
                         .id(ElementId::NamedInteger("commit-subject".into(), idx as u64))
                         .overflow_hidden()
-                        .child(h_flex().gap_2().overflow_hidden().child(subject_label))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .overflow_hidden()
+                                .map(|this| match ref_chips {
+                                    Some(ref_chips) => this
+                                        .child(
+                                            div().flex_1().min_w_0().child(subject_label),
+                                        )
+                                        .child(ref_chips),
+                                    None => this.child(subject_label),
+                                }),
+                        )
                         .into_any_element(),
                     column_label(formatted_time.into()),
                     {
@@ -2560,9 +2643,11 @@ impl GitGraph {
         self.select_commit_by_sha(oid, cx);
     }
 
-    /// Narrow-panel defaults: hide Date, Author and Commit, and start with the commit metadata collapsed.
+    /// Narrow-panel defaults: refs move into the description, Date, Author and Commit are
+    /// hidden, and the commit metadata starts collapsed.
     pub(crate) fn enter_panel_mode(&mut self, cx: &mut Context<Self>) {
         let hidden = self.column_visibility.as_mut_slice();
+        hidden[REFS_COLUMN_INDEX] = true;
         for column in GRAPH_LAYOUT_TABLE_OFFSET + 1..hidden.len() {
             hidden[column] = true;
         }
@@ -6588,10 +6673,11 @@ mod tests {
             graph.set_stacked_details(true, cx);
         });
         git_graph.read_with(&*cx, |graph, _| {
-            // Refs, Graph and Description stay; Date, Author and Commit are hidden.
+            // Graph and Description stay; Refs move into the description; Date, Author
+            // and Commit are hidden.
             assert_eq!(
                 graph.column_visibility.as_slice(),
-                &[false, false, false, true, true, true]
+                &[true, false, false, true, true, true]
             );
             assert!(graph.commit_details_metadata_collapsed);
             assert!(graph.stacked_details);
@@ -6682,8 +6768,8 @@ mod tests {
             assert_eq!(graph.log_source, LogSource::All, "all branches are shown");
             assert_eq!(
                 graph.column_visibility.as_slice(),
-                &[false, false, false, true, true, true],
-                "the narrow layout hides Date, Author and Commit"
+                &[true, false, false, true, true, true],
+                "the narrow layout hides Refs, Date, Author and Commit"
             );
             assert!(graph.commit_details_metadata_collapsed);
             assert_eq!(graph.graph_data.commits.len(), 3, "all commits are listed");

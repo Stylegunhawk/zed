@@ -2195,6 +2195,16 @@ pub async fn open_resolved_target(
     open_target: &workspace::path_link::OpenTarget,
     cx: &mut AsyncWindowContext,
 ) -> Result<bool> {
+    open_resolved_target_in_pane(workspace, open_target, None, cx).await
+}
+
+/// Like [`open_resolved_target`], but opens the file in `pane` when one is given.
+pub async fn open_resolved_target_in_pane(
+    workspace: &WeakEntity<Workspace>,
+    open_target: &workspace::path_link::OpenTarget,
+    pane: Option<WeakEntity<Pane>>,
+    cx: &mut AsyncWindowContext,
+) -> Result<bool> {
     let path_to_open = open_target.path();
     let mut opened_items = workspace
         .update_in(cx, |workspace, window, cx| {
@@ -2204,7 +2214,7 @@ pub async fn open_resolved_target(
                     visible: Some(workspace::OpenVisible::OnlyDirectories),
                     ..Default::default()
                 },
-                None,
+                pane,
                 window,
                 cx,
             )
