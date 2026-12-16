@@ -58,6 +58,7 @@ use language::{
     Anchor, Buffer, BufferEvent, Capability, Language, LanguageRegistry,
     proto::{deserialize_version, serialize_version},
 };
+use lru::LruCache;
 use parking_lot::Mutex;
 use paths::home_dir;
 use pending_op::{PendingOp, PendingOpId, PendingOps, PendingOpsSummary};
@@ -77,6 +78,7 @@ use std::{
     ffi::{OsStr, OsString},
     future::Future,
     mem,
+    num::NonZeroUsize,
     ops::Range,
     path::{Path, PathBuf},
     rc::{Rc, Weak},
@@ -789,6 +791,11 @@ pub struct JobInfo {
     pub message: SharedString,
 }
 
+/// Upper bound on loaded entries in `Repository::commit_data`. A git graph reads about 200
+/// rows around its viewport on every render, so this keeps many screens of history while
+/// scrolling through a very large one stays bounded.
+const MAX_LOADED_COMMIT_DATA: NonZeroUsize = NonZeroUsize::new(10_000).unwrap();
+
 struct CommitDataHandler {
     _task: Task<()>,
     commit_data_request: async_channel::Sender<Oid>,
@@ -858,6 +865,10 @@ pub struct Repository {
     initial_graph_data: HashMap<(LogSource, LogOrder), InitialGitGraphData>,
     commit_data_handler: CommitDataHandlerState,
     commit_data: HashMap<Oid, CommitDataState>,
+    /// Recency order of the `Loaded` entries in `commit_data`; pushing past capacity evicts the
+    /// least recently read one. `Loading` entries are never listed, so in-flight requests are
+    /// never dropped.
+    loaded_commit_data_lru: LruCache<Oid, ()>,
     auto_fetch: AutoFetchState,
 }
 
@@ -6753,6 +6764,7 @@ impl Repository {
             job_debug_queue: job_debug_queue::GitJobDebugQueue::new(),
             initial_graph_data: Default::default(),
             commit_data: Default::default(),
+            loaded_commit_data_lru: LruCache::new(MAX_LOADED_COMMIT_DATA),
             commit_data_handler: CommitDataHandlerState::Closed,
             auto_fetch: AutoFetchState::default(),
         };
@@ -6807,6 +6819,7 @@ impl Repository {
             pending_diff_base_loads: Default::default(),
             initial_graph_data: Default::default(),
             commit_data: Default::default(),
+            loaded_commit_data_lru: LruCache::new(MAX_LOADED_COMMIT_DATA),
             commit_data_handler: CommitDataHandlerState::Closed,
             auto_fetch: AutoFetchState::default(),
         }
@@ -7761,6 +7774,8 @@ impl Repository {
         cx: &mut Context<Self>,
     ) -> &CommitDataState {
         if self.commit_data.contains_key(&sha) {
+            // Renders read their rows here every frame, so rows on screen stay most recent.
+            self.loaded_commit_data_lru.promote(&sha);
             let data = &self.commit_data[&sha];
 
             if let CommitDataState::Loading(None) = data
@@ -7847,6 +7862,11 @@ impl Repository {
                         !matches!(old_value, Some(CommitDataState::Loaded(_))),
                         "We should never overwrite commit data"
                     );
+                    if let Some((evicted_sha, ())) = this.loaded_commit_data_lru.push(sha, ())
+                        && evicted_sha != sha
+                    {
+                        this.commit_data.remove(&evicted_sha);
+                    }
 
                     cx.notify();
                 });
@@ -11857,6 +11877,11 @@ impl Repository {
     pub fn set_branch_list_for_test(&mut self, branches: Vec<Branch>, cx: &mut Context<Self>) {
         self.snapshot.branch_list = branches.into();
         cx.emit(RepositoryEvent::BranchListChanged);
+    }
+
+    pub fn set_max_loaded_commit_data_for_test(&mut self, max: usize) {
+        self.loaded_commit_data_lru
+            .resize(NonZeroUsize::new(max).expect("max must be nonzero"));
     }
 
     pub fn loaded_commit_data_for_test(&self) -> HashMap<Oid, CommitData> {

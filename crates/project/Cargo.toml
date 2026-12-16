@@ -66,6 +66,7 @@ indexmap.workspace = true
 itertools.workspace = true
 language.workspace = true
 log.workspace = true
+lru.workspace = true
 lsp.workspace = true
 markdown.workspace = true
 node_runtime.workspace = true

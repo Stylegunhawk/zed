@@ -89,6 +89,13 @@ const REFS_COLUMN_INDEX: usize = 0;
 const GRAPH_COLUMN_INDEX: usize = 1;
 const GRAPH_LAYOUT_TABLE_OFFSET: usize = 2;
 const ROW_VERTICAL_PADDING: Pixels = px(4.0);
+/// The most commits laid out in one go. A history the repository already has (a repository
+/// switched back to, a second graph over the same history) is laid out a chunk per turn of the
+/// event loop, so a large history never stalls a frame.
+const LAYOUT_CHUNK_SIZE: usize = 2_000;
+/// Lines spanning more rows than this are listed in `GraphData::long_lines`; shorter lines
+/// near the viewport are found by binary search (see `GraphData::lines_overlapping`).
+const LONG_LINE_ROWS: usize = 512;
 
 struct CopiedState {
     copied_at: Option<Instant>,
@@ -916,6 +923,8 @@ struct GraphData {
     max_commit_count: AllCommitCount,
     max_lanes: usize,
     lines: Vec<Rc<CommitLine>>,
+    /// Indices into `lines` of the lines spanning more than `LONG_LINE_ROWS` rows, ascending.
+    long_lines: Vec<usize>,
     active_commit_lines: HashMap<CommitLineKey, usize>,
     active_commit_lines_by_parent: HashMap<Oid, SmallVec<[usize; 1]>>,
 }
@@ -932,6 +941,7 @@ impl GraphData {
             max_commit_count: AllCommitCount::NotLoaded,
             max_lanes: 0,
             lines: Vec::default(),
+            long_lines: Vec::default(),
             active_commit_lines: HashMap::default(),
             active_commit_lines_by_parent: HashMap::default(),
         }
@@ -943,6 +953,7 @@ impl GraphData {
         self.parent_to_lanes.clear();
         self.commits.clear();
         self.lines.clear();
+        self.long_lines.clear();
         self.active_commit_lines.clear();
         self.active_commit_lines_by_parent.clear();
         self.next_color = BranchColor(0);
@@ -1017,9 +1028,14 @@ impl GraphData {
                         }
                     }
 
+                    // `lines` stays sorted by `full_interval.end`: a line ends on the row being
+                    // laid out, and rows are laid out in order.
                     if let Some(commit_line) =
                         state.to_commit_lines(commit_row, lane_column, commit_lane, commit_color)
                     {
+                        if commit_line.full_interval.len() > LONG_LINE_ROWS {
+                            self.long_lines.push(self.lines.len());
+                        }
                         self.lines.push(Rc::new(commit_line));
                     }
                 }
@@ -1079,6 +1095,37 @@ impl GraphData {
         }
 
         self.max_commit_count = AllCommitCount::Loading(self.commits.len());
+    }
+
+    /// The lines with a row in `rows.start..=rows.end`, in `lines` order: the same result as
+    /// filtering all of `lines`, without visiting the lines far from `rows`.
+    fn lines_overlapping(&self, rows: &Range<usize>) -> Vec<Rc<CommitLine>> {
+        // `lines` is sorted by `full_interval.end`, so the lines ending in `rows` or up to
+        // LONG_LINE_ROWS below it are one contiguous run. A line ending further down only
+        // reaches `rows` if it spans more than LONG_LINE_ROWS rows, so it is in `long_lines`.
+        // ponytail: long lines past the run are scanned in full; bucket them by row if a
+        // history ever has tens of thousands of them.
+        let first = self
+            .lines
+            .partition_point(|line| line.full_interval.end < rows.start);
+        let reach = rows.end.saturating_add(LONG_LINE_ROWS);
+        let last = self
+            .lines
+            .partition_point(|line| line.full_interval.end <= reach)
+            .max(first);
+        let first_long = self.long_lines.partition_point(|&index| index < last);
+        self.lines[first..last]
+            .iter()
+            .chain(
+                self.long_lines[first_long..]
+                    .iter()
+                    .map(|&index| &self.lines[index]),
+            )
+            .filter(|line| {
+                line.full_interval.start <= rows.end && line.full_interval.end >= rows.start
+            })
+            .cloned()
+            .collect()
     }
 }
 
@@ -1504,6 +1551,20 @@ pub struct GitGraph {
     nav_history: Option<ItemNavHistory>,
     /// Set by the Git panel's History tab: commit details go below the list instead of beside it.
     stacked_details: bool,
+    /// Lays out the rest of the loaded commits, a chunk per turn of the event loop.
+    _layout_task: Option<Task<()>>,
+    /// A ref changed and the history is reloading: the rows on screen stay until the reload
+    /// has rows to replace them (see `layout_loaded_commits`), so the graph doesn't flash
+    /// "Loading".
+    reload_pending: bool,
+    /// Redraws when commit details load: the repository reports them with a notify, not an
+    /// event, and a cached view redraws only on its own notify.
+    _repository_observation: Option<Subscription>,
+    /// Set by the Git panel while it hides this graph: load events are skipped until the
+    /// graph is drawn again, which catches up (see `suspend`).
+    suspended: bool,
+    #[cfg(test)]
+    render_count: usize,
 }
 
 impl GitGraph {
@@ -1514,12 +1575,100 @@ impl GitGraph {
         self.selected_entry_idx = None;
         self.hovered_entry_idx = None;
         self.graph_data.clear();
+        self.reload_pending = false;
+        self._layout_task = None;
         self.search_state.matches.clear();
         self.search_state.selected_index = None;
         self.search_state.state.next_state();
         self.context_menu = None;
         cx.emit(ItemEvent::Edit);
         cx.notify();
+    }
+
+    /// A ref changed, so the history is reloaded. Unlike `invalidate_state`, the rows on screen
+    /// stay until the reload has rows to replace them (see `layout_loaded_commits`). The reload
+    /// starts on the next render, so the HeadChanged and BranchListChanged of one scan share one
+    /// load.
+    fn reload_graph(&mut self, cx: &mut Context<Self>) {
+        if self.graph_data.commits.is_empty() {
+            self.invalidate_state(cx);
+            return;
+        }
+        self.reload_pending = true;
+        self._layout_task = None;
+        self.search_state.matches.clear();
+        self.search_state.selected_index = None;
+        self.search_state.state.next_state();
+        cx.emit(ItemEvent::Edit);
+        cx.notify();
+    }
+
+    /// Lays out up to `LAYOUT_CHUNK_SIZE` more of the commits the repository has loaded,
+    /// starting the load if it hasn't, and continues on the next turn of the event loop while
+    /// more are waiting. After a ref change it first swaps out the old rows, once the reload has
+    /// rows or has finished. Selects a pending commit once its row is laid out. `load_finished`
+    /// is set by the load's completion events, which arrive while the load still reports itself
+    /// as running. Callers notify. Returns whether the history is still loading.
+    fn layout_loaded_commits(&mut self, load_finished: bool, cx: &mut Context<Self>) -> bool {
+        let Some(repository) = self.get_repository(cx) else {
+            return false;
+        };
+        let (is_loading, has_more, pending_index) = repository.update(cx, |repository, cx| {
+            let log_source = self.log_source.clone();
+            let GraphDataResponse {
+                commits,
+                is_loading,
+                error: _,
+            } = repository.graph_data(log_source, self.log_order, 0..usize::MAX, cx);
+            let finished = load_finished || !is_loading;
+            if self.reload_pending {
+                if commits.is_empty() && !finished {
+                    // Keep showing the old rows until the reload has some to replace them.
+                    return (is_loading, false, None);
+                }
+                self.reload_pending = false;
+                self.graph_data.clear();
+                self.selected_entry_idx = None;
+                self.hovered_entry_idx = None;
+                self.context_menu = None;
+                if self.pending_select_sha.is_none() {
+                    self.pending_select_sha = self.selected_commit_sha;
+                }
+            }
+
+            let start = self.graph_data.commits.len().min(commits.len());
+            let end = commits.len().min(start + LAYOUT_CHUNK_SIZE);
+            if start < end {
+                self.graph_data.add_commits(&commits[start..end]);
+            }
+            let has_more = end < commits.len();
+
+            let pending_index = self.pending_select_sha.and_then(|oid| {
+                repository
+                    .get_graph_data(self.log_source.clone(), self.log_order)
+                    .and_then(|data| data.commit_oid_to_index.get(&oid).copied())
+            });
+            if finished && self.pending_select_sha.is_some() && pending_index.is_none() {
+                self.pending_selection_not_found();
+            }
+            (is_loading, has_more, pending_index)
+        });
+
+        if has_more {
+            self._layout_task = Some(cx.spawn(async move |this, cx| {
+                this.update(cx, |this, cx| {
+                    this.layout_loaded_commits(false, cx);
+                    cx.notify();
+                })
+                .ok();
+            }));
+        }
+        if let Some(index) = pending_index
+            && index < self.graph_data.commits.len()
+        {
+            self.select_entry(index, ScrollStrategy::Nearest, cx);
+        }
+        is_loading
     }
 
     fn clear_selection(&mut self) {
@@ -1924,9 +2073,16 @@ impl GitGraph {
             pending_select_sha: None,
             nav_history: None,
             stacked_details: false,
+            _layout_task: None,
+            reload_pending: false,
+            _repository_observation: None,
+            suspended: false,
+            #[cfg(test)]
+            render_count: 0,
         };
 
-        this.fetch_initial_graph_data(cx);
+        this.observe_repository(cx);
+        this.layout_loaded_commits(false, cx);
         this
     }
 
@@ -1938,22 +2094,11 @@ impl GitGraph {
     ) {
         match event {
             RepositoryEvent::GraphEvent((source, order), event)
-                if source == &self.log_source && order == &self.log_order =>
+                if !self.suspended && source == &self.log_source && order == &self.log_order =>
             {
                 match event {
                     GitGraphEvent::FullyLoaded => {
-                        if let Some(oid) = self.pending_select_sha {
-                            let pending_sha_index = repository
-                                .read(cx)
-                                .get_graph_data(source.clone(), *order)
-                                .and_then(|data| data.commit_oid_to_index.get(&oid).copied());
-                            match pending_sha_index {
-                                Some(index) => {
-                                    self.select_entry(index, ScrollStrategy::Nearest, cx)
-                                }
-                                None => self.pending_selection_not_found(),
-                            }
-                        }
+                        self.layout_loaded_commits(true, cx);
                         let count = match self.graph_data.max_commit_count {
                             AllCommitCount::FullyLoaded(count) | AllCommitCount::Loading(count) => {
                                 count
@@ -1964,75 +2109,37 @@ impl GitGraph {
                         cx.notify();
                     }
                     GitGraphEvent::LoadingError => {
+                        self.layout_loaded_commits(true, cx);
                         cx.notify();
                     }
-                    GitGraphEvent::CountUpdated(commit_count) => {
-                        let old_count = self.graph_data.commits.len();
-
-                        if let Some(pending_selection_index) =
-                            repository.update(cx, |repository, cx| {
-                                let GraphDataResponse {
-                                    commits,
-                                    is_loading,
-                                    error: _,
-                                } = repository.graph_data(
-                                    source.clone(),
-                                    *order,
-                                    old_count..*commit_count,
-                                    cx,
-                                );
-                                self.graph_data.add_commits(commits);
-
-                                let pending_sha_index = self.pending_select_sha.and_then(|oid| {
-                                    repository.get_graph_data(source.clone(), *order).and_then(
-                                        |data| data.commit_oid_to_index.get(&oid).copied(),
-                                    )
-                                });
-
-                                if !is_loading && pending_sha_index.is_none() {
-                                    self.pending_selection_not_found();
-                                }
-
-                                pending_sha_index
-                            })
-                        {
-                            self.select_entry(pending_selection_index, ScrollStrategy::Nearest, cx);
-                        }
-
+                    GitGraphEvent::CountUpdated(_) => {
+                        self.layout_loaded_commits(false, cx);
                         cx.notify();
                     }
                 }
             }
             RepositoryEvent::TagsChanged => {
-                self.invalidate_state(cx);
+                self.reload_graph(cx);
             }
             RepositoryEvent::HeadChanged | RepositoryEvent::BranchListChanged => {
                 // Only invalidate if we scanned atleast once,
                 // meaning we are not inside the initial repo loading state
                 // NOTE: this fixes an loading performance regression
                 if repository.read(cx).scan_id > 1 {
-                    self.invalidate_state(cx);
+                    self.reload_graph(cx);
+                } else {
+                    // No reload yet, but the HEAD ref chip reads the branch.
+                    cx.notify();
                 }
             }
             RepositoryEvent::StashEntriesChanged if self.log_source == LogSource::All => {
                 // Stash entries initial's scan id is 2, so we don't want to invalidate the graph before that
                 if repository.read(cx).scan_id > 2 {
-                    self.invalidate_state(cx);
+                    self.reload_graph(cx);
                 }
             }
             RepositoryEvent::GraphEvent(_, _) => {}
             _ => {}
-        }
-    }
-
-    fn fetch_initial_graph_data(&mut self, cx: &mut App) {
-        if let Some(repository) = self.get_repository(cx) {
-            repository.update(cx, |repository, cx| {
-                let commits = repository
-                    .graph_data(self.log_source.clone(), self.log_order, 0..usize::MAX, cx)
-                    .commits;
-                self.graph_data.add_commits(commits);
-            });
         }
     }
 
@@ -2266,6 +2373,11 @@ impl GitGraph {
         // With the Refs column hidden (the narrow panel layout), a commit's refs are shown
         // at the end of its description instead, like VS Code's graph.
         let inline_refs = !self.is_path_history() && !self.is_refs_column_visible();
+        // The table drops hidden cells after this returns, so only build the ones it shows.
+        // Each row still needs all TABLE_COLUMN_COUNT cells: the table filters by index.
+        let table_offset = self.table_column_offset();
+        let [show_date, show_author, show_sha] =
+            [1, 2, 3].map(|column| self.is_column_visible(table_offset + column));
         let head_branch_name: Option<SharedString> = repository.as_ref().and_then(|repo| {
             repo.read(cx)
                 .branch
@@ -2291,7 +2403,6 @@ impl GitGraph {
                         .clone()
                 });
 
-                let short_sha = commit.data.sha.display_short();
                 let mut formatted_time = String::new();
                 let subject: SharedString;
                 let author_name: SharedString;
@@ -2302,11 +2413,13 @@ impl GitGraph {
                     author_name = data.author_name.clone();
                     author_email =
                         (!data.author_email.is_empty()).then(|| data.author_email.clone());
-                    formatted_time = format_timestamp(
-                        data.commit_timestamp,
-                        GitGraphSettings::get_global(cx).date_style,
-                        cx,
-                    );
+                    if show_date {
+                        formatted_time = format_timestamp(
+                            data.commit_timestamp,
+                            GitGraphSettings::get_global(cx).date_style,
+                            cx,
+                        );
+                    }
                 } else {
                     subject = "Loading…".into();
                     author_name = SharedString::default();
@@ -2387,8 +2500,12 @@ impl GitGraph {
                             }
                         }))
                         .into_any_element(),
-                    column_label(formatted_time.into()),
-                    {
+                    if show_date {
+                        column_label(formatted_time.into())
+                    } else {
+                        div().into_any_element()
+                    },
+                    if show_author {
                         let avatar_sha: SharedString = commit.data.sha.to_string().into();
                         let avatar = CommitAvatar::new(&avatar_sha, author_email, remote.as_ref())
                             .size(px(16.))
@@ -2401,8 +2518,14 @@ impl GitGraph {
                             .child(avatar)
                             .child(column_label(author_name))
                             .into_any_element()
+                    } else {
+                        div().into_any_element()
                     },
-                    column_label(short_sha.into()),
+                    if show_sha {
+                        column_label(commit.data.sha.display_short().into())
+                    } else {
+                        div().into_any_element()
+                    },
                 ]
             })
             .collect()
@@ -2800,6 +2923,15 @@ impl GitGraph {
         cx.notify();
     }
 
+    /// Called by the Git panel when it hides its History graph: load events are skipped and
+    /// the layout catch-up stops. The next render resumes and catches up (see `render`).
+    pub(crate) fn suspend(&mut self, cx: &mut Context<Self>) {
+        self.suspended = true;
+        self._layout_task = None;
+        // Re-renders on the next frame that shows it, even if that is the current one.
+        cx.notify();
+    }
+
     pub(crate) fn set_stacked_details(&mut self, stacked: bool, cx: &mut Context<Self>) {
         if self.stacked_details != stacked {
             self.stacked_details = stacked;
@@ -2816,9 +2948,16 @@ impl GitGraph {
                 .contains_key(&repo_id)
         {
             self.repo_id = repo_id;
+            self.observe_repository(cx);
             self.clear_selection();
             self.invalidate_state(cx);
         }
+    }
+
+    fn observe_repository(&mut self, cx: &mut Context<Self>) {
+        self._repository_observation = self
+            .get_repository(cx)
+            .map(|repository| cx.observe(&repository, |_, _, cx| cx.notify()));
     }
 
     pub fn select_commit_by_sha(&mut self, sha: impl TryInto<Oid>, cx: &mut Context<Self>) {
@@ -2827,18 +2966,21 @@ impl GitGraph {
                 return;
             };
 
-            let Some(index) = selected_repository
+            let index = selected_repository
                 .read(cx)
                 .get_graph_data(this.log_source.clone(), this.log_order)
                 .and_then(|data| data.commit_oid_to_index.get(&oid))
-                .copied()
-            else {
-                this.pending_select_sha = Some(oid);
-                return;
-            };
+                .copied();
 
-            this.pending_select_sha = None;
-            this.select_entry(index, ScrollStrategy::Center, cx);
+            // The repository's rows can be ahead of the laid-out ones, or belong to the reload
+            // that replaces them: select the commit once its row is laid out.
+            match index {
+                Some(index) if !this.reload_pending && index < this.graph_data.commits.len() => {
+                    this.pending_select_sha = None;
+                    this.select_entry(index, ScrollStrategy::Center, cx);
+                }
+                _ => this.pending_select_sha = Some(oid),
+            }
         }
 
         if let Ok(oid) = sha.try_into() {
@@ -3894,16 +4036,7 @@ impl GitGraph {
         let viewport_range = first_visible_row.min(loaded_commit_count.saturating_sub(1))
             ..(last_visible_row).min(loaded_commit_count);
         let rows = self.graph_data.commits[viewport_range.clone()].to_vec();
-        let commit_lines: Vec<_> = self
-            .graph_data
-            .lines
-            .iter()
-            .filter(|line| {
-                line.full_interval.start <= viewport_range.end
-                    && line.full_interval.end >= viewport_range.start
-            })
-            .cloned()
-            .collect();
+        let commit_lines = self.graph_data.lines_overlapping(&viewport_range);
 
         let mut lines: BTreeMap<usize, Vec<_>> = BTreeMap::new();
 
@@ -4505,6 +4638,11 @@ impl GitGraph {
     }
 
     fn commit_count_and_loading_state(&mut self, cx: &mut Context<Self>) -> (usize, bool) {
+        // After a ref change the reload starts here, on the next render, and replaces the rows
+        // on screen once it has some.
+        if self.reload_pending {
+            self.layout_loaded_commits(false, cx);
+        }
         match self.graph_data.max_commit_count {
             AllCommitCount::FullyLoaded(count) => (count, false),
             AllCommitCount::Loading(count) => {
@@ -4522,27 +4660,10 @@ impl GitGraph {
                 (count, is_loading)
             }
             AllCommitCount::NotLoaded => {
-                let (commit_count, is_loading) = if let Some(repository) = self.get_repository(cx) {
-                    repository.update(cx, |repository, cx| {
-                        // Start loading the graph data if we haven't started already
-                        let GraphDataResponse {
-                            commits,
-                            is_loading,
-                            error: _,
-                        } = repository.graph_data(
-                            self.log_source.clone(),
-                            self.log_order,
-                            0..usize::MAX,
-                            cx,
-                        );
-                        self.graph_data.add_commits(commits);
-                        (commits.len(), is_loading)
-                    })
-                } else {
-                    (0, false)
-                };
-
-                (commit_count, is_loading)
+                // Starts the load if needed and lays out the first chunk of what is cached; the
+                // rest follows on later turns instead of stalling this frame.
+                let is_loading = self.layout_loaded_commits(false, cx);
+                (self.graph_data.commits.len(), is_loading)
             }
         }
     }
@@ -4666,6 +4787,15 @@ impl GitGraph {
 
 impl Render for GitGraph {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.render_count += 1;
+        }
+        // Drawn again after the Git panel suspended it: lay out what loaded meanwhile.
+        if self.suspended {
+            self.suspended = false;
+            self.layout_loaded_commits(false, cx);
+        }
         self.fit_graph_column(cx);
 
         // This happens when we changed branches, we should refresh our search as well
@@ -6306,6 +6436,56 @@ mod tests {
     }
 
     #[test]
+    fn test_lines_overlapping_matches_full_scan() {
+        for seed in 0..8 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let num_commits = rng.random_range(1_000..3_000);
+            let commits = generate_random_commit_dag(&mut rng, num_commits, false);
+
+            // Lay out in uneven chunks, as streaming and chunked layout do.
+            let mut graph_data = GraphData::new(8);
+            let mut start = 0;
+            while start < commits.len() {
+                let end = (start + rng.random_range(1..=LAYOUT_CHUNK_SIZE)).min(commits.len());
+                graph_data.add_commits(&commits[start..end]);
+                start = end;
+            }
+            assert!(
+                graph_data
+                    .lines
+                    .is_sorted_by_key(|line| line.full_interval.end),
+                "seed={seed}: lines must stay sorted by their end row"
+            );
+            assert!(
+                !graph_data.long_lines.is_empty(),
+                "seed={seed}: the history should have long lines"
+            );
+
+            let mut viewports = vec![0..0, 0..1, 0..num_commits, num_commits - 1..num_commits];
+            for _ in 0..200 {
+                let start = rng.random_range(0..num_commits);
+                viewports.push(start..(start + rng.random_range(0..80)).min(num_commits));
+            }
+            for rows in viewports {
+                let expected: Vec<_> = graph_data
+                    .lines
+                    .iter()
+                    .filter(|line| {
+                        line.full_interval.start <= rows.end
+                            && line.full_interval.end >= rows.start
+                    })
+                    .collect();
+                let actual = graph_data.lines_overlapping(&rows);
+                assert_eq!(actual.len(), expected.len(), "seed={seed} rows={rows:?}");
+                assert!(
+                    actual.iter().zip(&expected).all(|(a, b)| Rc::ptr_eq(a, b)),
+                    "seed={seed} rows={rows:?}: different lines or order than a full scan"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_git_graph_random_commits() {
         for seed in 0..100 {
             let mut rng = StdRng::seed_from_u64(seed);
@@ -7162,6 +7342,127 @@ mod tests {
     /// The History tab's graph column fits its lanes and keeps that width as the panel grows,
     /// shrinks with a narrow panel, follows a drag of its divider within limits, keeps a
     /// dragged width when the panel is resized, and fits the lanes again on a double-click.
+    /// The History tab's graph is cached: Git panel updates don't re-render it, while its
+    /// own changes (commit details arriving from the repository) do.
+    #[gpui::test]
+    async fn test_history_tab_graph_renders_only_when_it_changes(cx: &mut TestAppContext) {
+        let (_workspace, panel, graph, cx) = open_branched_history_tab(cx).await;
+        draw_window(cx);
+        let renders =
+            |cx: &mut gpui::VisualTestContext| graph.read_with(&*cx, |graph, _| graph.render_count);
+        let before = renders(cx);
+
+        panel.update(cx, |_, cx| cx.notify());
+        draw_window(cx);
+        assert_eq!(renders(cx), before, "a Git panel update doesn't re-render the graph");
+
+        let repository = graph
+            .read_with(&*cx, |graph, cx| graph.get_repository(cx))
+            .expect("the graph should have a repository");
+        repository.update(cx, |_, cx| cx.notify());
+        draw_window(cx);
+        assert!(renders(cx) > before, "loaded commit details redraw the graph");
+    }
+
+    /// While the History graph is hidden (Changes tab, closed dock) it does no layout work;
+    /// shown again, it catches up and keeps its selection.
+    #[gpui::test]
+    async fn test_history_tab_graph_suspended_while_hidden(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(Path::new("/project"), json!({ ".git": {}, "file.txt": "content" }))
+            .await;
+        let [first, second, third, fourth] = [1, 2, 3, 4].map(test_oid);
+        set_linear_history(&fs, &[second, first]);
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        cx.run_until_parked();
+        let repository = project
+            .read_with(cx, |project, cx| project.active_repository(cx))
+            .expect("should have a repository");
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
+        let (panel, graph) = open_history_tab(&workspace, cx);
+        let graph = graph.expect("the History tab should show the Git Graph");
+        graph.update(cx, |graph, cx| {
+            graph.select_entry(1, ScrollStrategy::Nearest, cx)
+        });
+        cx.run_until_parked();
+        let shas = |cx: &mut gpui::VisualTestContext| -> Vec<Oid> {
+            graph.read_with(&*cx, |graph, _| {
+                graph
+                    .graph_data
+                    .commits
+                    .iter()
+                    .map(|commit| commit.data.sha)
+                    .collect()
+            })
+        };
+        let selected = |cx: &mut gpui::VisualTestContext| {
+            graph.read_with(&*cx, |graph, _| selected_row_sha(graph))
+        };
+        let show_history = |cx: &mut gpui::VisualTestContext| {
+            panel.update_in(cx, |panel, window, cx| {
+                panel.open_history_graph_for_test(window, cx);
+            });
+            draw_window(cx);
+        };
+        let reload_elsewhere = |cx: &mut gpui::VisualTestContext| {
+            repository.update(cx, |repository, cx| {
+                repository.graph_data(LogSource::All, LogOrder::default(), 0..0, cx);
+            });
+            cx.run_until_parked();
+        };
+
+        // Hiding and showing with nothing changed keeps the layout.
+        let first_row = graph.read_with(&*cx, |graph, _| graph.graph_data.commits[0].clone());
+        panel.update_in(cx, |panel, window, cx| {
+            panel.show_changes_tab_for_test(window, cx)
+        });
+        cx.run_until_parked();
+        show_history(cx);
+        assert!(Rc::ptr_eq(
+            &first_row,
+            &graph.read_with(&*cx, |graph, _| graph.graph_data.commits[0].clone())
+        ));
+        assert_eq!(selected(cx), Some(first));
+
+        // On the Changes tab, a reload started elsewhere is not laid out until shown.
+        panel.update_in(cx, |panel, window, cx| {
+            panel.show_changes_tab_for_test(window, cx)
+        });
+        set_linear_history(&fs, &[third, second, first]);
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        cx.run_until_parked();
+        reload_elsewhere(cx);
+        assert_eq!(shas(cx), vec![second, first], "a hidden graph does no layout work");
+        show_history(cx);
+        assert_eq!(shas(cx), vec![third, second, first]);
+        assert_eq!(selected(cx), Some(first));
+
+        // The same with the Git panel's dock closed.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.close_panel::<crate::git_panel::GitPanel>(window, cx)
+        });
+        cx.run_until_parked();
+        set_linear_history(&fs, &[fourth, third, second, first]);
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        cx.run_until_parked();
+        reload_elsewhere(cx);
+        assert_eq!(shas(cx), vec![third, second, first]);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.open_panel::<crate::git_panel::GitPanel>(window, cx)
+        });
+        draw_window(cx);
+        assert_eq!(shas(cx), vec![fourth, third, second, first]);
+        assert_eq!(selected(cx), Some(first));
+    }
+
     #[gpui::test]
     async fn test_history_tab_graph_column_width(cx: &mut TestAppContext) {
         let (workspace, panel, graph, cx) = open_branched_history_tab(cx).await;
@@ -7761,6 +8062,174 @@ mod tests {
             commits.len(),
             "graph data should be reloaded after switching back"
         );
+    }
+
+    /// A history the repository already has is laid out a chunk per turn, never all in one
+    /// frame, and the result matches laying it out in one go.
+    #[gpui::test]
+    async fn test_cached_history_is_laid_out_a_chunk_at_a_time(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(Path::new("/project_a"), json!({ ".git": {}, "file.txt": "content" }))
+            .await;
+        fs.insert_tree(Path::new("/project_b"), json!({ ".git": {}, "other.txt": "content" }))
+            .await;
+        let commit_count = LAYOUT_CHUNK_SIZE * 2 + 7;
+        let mut rng = StdRng::seed_from_u64(42);
+        let commits = generate_random_commit_dag(&mut rng, commit_count, false);
+        fs.set_graph_commits(Path::new("/project_a/.git"), commits.clone());
+        let project = Project::test(
+            fs.clone(),
+            [Path::new("/project_a"), Path::new("/project_b")],
+            cx,
+        )
+        .await;
+        cx.run_until_parked();
+        let repository_at = |path: &str, cx: &mut TestAppContext| {
+            project.read_with(cx, |project, cx| {
+                project
+                    .repositories(cx)
+                    .values()
+                    .find(|repository| {
+                        repository.read(cx).work_directory_abs_path.as_ref() == Path::new(path)
+                    })
+                    .cloned()
+                    .expect("the repository should exist")
+            })
+        };
+        let first_repository = repository_at("/project_a", cx);
+        let second_repository = repository_at("/project_b", cx);
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace_weak =
+            multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
+        let new_graph = |cx: &mut gpui::VisualTestContext| {
+            cx.new_window_entity(|window, cx| {
+                GitGraph::new(
+                    first_repository.read(cx).id,
+                    project.read(cx).git_store().clone(),
+                    workspace_weak.clone(),
+                    None,
+                    window,
+                    cx,
+                )
+            })
+        };
+        let git_graph = new_graph(cx);
+        cx.run_until_parked();
+        assert_eq!(
+            git_graph.read_with(&*cx, |graph, _| graph.graph_data.commits.len()),
+            commit_count
+        );
+
+        git_graph.update(cx, |graph, cx| {
+            graph.set_repo_id(second_repository.read(cx).id, cx)
+        });
+        cx.run_until_parked();
+        git_graph.update(cx, |graph, cx| {
+            graph.set_repo_id(first_repository.read(cx).id, cx)
+        });
+        let last_sha = commits[commit_count - 1].sha;
+        git_graph.update(cx, |graph, cx| {
+            // The render's call lays out one chunk; the list shows only laid-out rows.
+            assert_eq!(
+                graph.commit_count_and_loading_state_for_test(cx),
+                (LAYOUT_CHUNK_SIZE, false)
+            );
+            assert_eq!(graph.graph_data.commits.len(), LAYOUT_CHUNK_SIZE);
+            // A commit that isn't laid out yet is selected once its row is.
+            graph.select_commit_by_sha(last_sha, cx);
+            assert_eq!(graph.pending_select_sha, Some(last_sha));
+        });
+        cx.run_until_parked();
+        git_graph.read_with(&*cx, |graph, _| {
+            assert_eq!(graph.graph_data.commits.len(), commit_count);
+            assert_eq!(graph.selected_entry_idx, Some(commit_count - 1));
+            assert_eq!(graph.pending_select_sha, None);
+            let mut whole = GraphData::new(graph.graph_data.accent_colors_count);
+            whole.add_commits(&commits);
+            let rows = |data: &GraphData| {
+                data.commits
+                    .iter()
+                    .map(|commit| (commit.data.sha, commit.lane, commit.color_idx))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(rows(&graph.graph_data), rows(&whole));
+            assert_eq!(
+                format!("{:?}", graph.graph_data.lines),
+                format!("{:?}", whole.lines),
+                "chunked layout matches one-shot layout"
+            );
+        });
+
+        // GitGraph::new over a cached history lays out one chunk, then the rest.
+        let second_graph = new_graph(cx);
+        assert_eq!(
+            second_graph.read_with(&*cx, |graph, _| graph.graph_data.commits.len()),
+            LAYOUT_CHUNK_SIZE
+        );
+        cx.run_until_parked();
+        assert_eq!(
+            second_graph.read_with(&*cx, |graph, _| graph.graph_data.commits.len()),
+            commit_count
+        );
+    }
+
+    /// After a ref change the graph keeps its rows (no "Loading") until the reload has rows to
+    /// replace them, and the selection follows its commit.
+    #[gpui::test]
+    async fn test_ref_change_keeps_rows_until_reload_has_rows(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let [first, second, third, fourth] = [1, 2, 3, 4].map(test_oid);
+        let (project, git_graph, cx) =
+            open_git_graph_with_history(&fs, &[third, second, first], cx).await;
+        git_graph.update(cx, |graph, cx| {
+            graph.select_entry(1, ScrollStrategy::Nearest, cx)
+        });
+        cx.run_until_parked();
+        let repository = project
+            .read_with(&*cx, |project, cx| project.active_repository(cx))
+            .expect("should have an active repository");
+        let shas = |graph: &GitGraph| -> Vec<Oid> {
+            graph
+                .graph_data
+                .commits
+                .iter()
+                .map(|commit| commit.data.sha)
+                .collect()
+        };
+
+        set_linear_history(&fs, &[fourth, third, second, first]);
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        cx.run_until_parked();
+
+        // Nothing reloads before the graph is drawn, and it keeps its rows meanwhile.
+        assert!(repository.read_with(&*cx, |repository, _| {
+            repository
+                .get_graph_data(LogSource::default(), LogOrder::default())
+                .is_none()
+        }));
+        git_graph.update(cx, |graph, cx| {
+            assert!(graph.reload_pending);
+            assert_eq!(shas(graph), vec![third, second, first]);
+            assert_eq!(selected_row_sha(graph), Some(second));
+            // The render's call starts the reload; no "Loading" while it has no rows yet.
+            assert_eq!(graph.commit_count_and_loading_state_for_test(cx).0, 3);
+            assert_eq!(shas(graph), vec![third, second, first]);
+        });
+
+        cx.run_until_parked();
+        git_graph.read_with(&*cx, |graph, _| {
+            assert!(!graph.reload_pending);
+            assert_eq!(shas(graph), vec![fourth, third, second, first]);
+            assert_eq!(graph.selected_entry_idx, Some(2));
+            assert_eq!(selected_row_sha(graph), Some(second));
+            assert_eq!(graph.hovered_entry_idx, None);
+        });
     }
 
     #[gpui::test]
@@ -8827,6 +9296,110 @@ mod tests {
                 "focusing the git graph item should focus the search editor"
             );
         });
+    }
+
+    /// Each table cell follows its own column's visibility: hidden cells aren't built, and a
+    /// column shown again renders again.
+    #[gpui::test]
+    async fn test_table_cells_follow_their_own_column_visibility(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(Path::new("/project"), json!({ ".git": {}, "file.txt": "content" }))
+            .await;
+        let commits = [4, 3, 2, 1].map(test_oid);
+        set_linear_history(&fs, &commits);
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        cx.run_until_parked();
+        let repository = project
+            .read_with(cx, |project, cx| project.active_repository(cx))
+            .expect("should have a repository");
+        let (git_graph, cx) = cx.add_window_view(|window, cx| {
+            let repository_id = repository.read(cx).id;
+            let git_store = project.read(cx).git_store().clone();
+            GitGraph::new(
+                repository_id,
+                git_store,
+                WeakEntity::new_invalid(),
+                None,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        // With no remote, each author cell paints CommitAvatar's placeholder, whose background
+        // is element_disabled, so these quads count the author cells built.
+        let disabled = cx.update(|_, cx| cx.theme().colors().element_disabled);
+        let avatar_quads = |cx: &mut gpui::VisualTestContext| -> usize {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                window
+                    .painted_quads()
+                    .iter()
+                    .filter(|quad| quad.background.as_solid() == Some(disabled))
+                    .count()
+            })
+        };
+        let author = GRAPH_LAYOUT_TABLE_OFFSET + 2;
+        let commit = GRAPH_LAYOUT_TABLE_OFFSET + 3;
+
+        let shown = avatar_quads(cx);
+        git_graph.update(cx, |graph, cx| graph.toggle_column_visibility(author, cx));
+        let hidden = avatar_quads(cx);
+        assert_eq!(shown, hidden + commits.len(), "one author cell per row while shown");
+
+        // Author shown while Commit is hidden: the author cell follows its own column.
+        git_graph.update(cx, |graph, cx| {
+            graph.toggle_column_visibility(commit, cx);
+            graph.toggle_column_visibility(author, cx);
+        });
+        assert_eq!(avatar_quads(cx), shown, "a re-shown Author column renders again");
+    }
+
+    /// The commit details cache keeps the most recently read entries, evicts the least recently
+    /// read past its cap, and loads an evicted entry again on demand.
+    #[gpui::test]
+    async fn test_commit_data_cache_evicts_least_recently_used(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(Path::new("/project"), json!({ ".git": {}, "file.txt": "content" }))
+            .await;
+        let [a, b, c, d] = [1, 2, 3, 4].map(test_oid);
+        set_linear_history(&fs, &[d, c, b, a]);
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        cx.run_until_parked();
+        let repository = project
+            .read_with(cx, |project, cx| project.active_repository(cx))
+            .expect("should have a repository");
+        repository.update(cx, |repository, _| {
+            repository.set_max_loaded_commit_data_for_test(3)
+        });
+
+        // One sha at a time, so the load order (and LRU order) is deterministic.
+        let fetch = |sha: Oid, cx: &mut TestAppContext| {
+            repository.update(cx, |repository, cx| {
+                repository.fetch_commit_data(sha, false, cx);
+            });
+            cx.run_until_parked();
+        };
+        let loaded = |cx: &mut TestAppContext| -> HashSet<Oid> {
+            repository.read_with(cx, |repository, _| {
+                repository.loaded_commit_data_for_test().into_keys().collect()
+            })
+        };
+
+        for sha in [a, b, c] {
+            fetch(sha, cx);
+        }
+        assert_eq!(loaded(cx), HashSet::from_iter([a, b, c]));
+        // Re-reading `a` (as each render does for its rows) keeps it, so `b` is evicted.
+        fetch(a, cx);
+        fetch(d, cx);
+        assert_eq!(loaded(cx), HashSet::from_iter([a, c, d]));
+        // An evicted entry loads again on demand and evicts the least recent one (`c`).
+        fetch(b, cx);
+        assert_eq!(loaded(cx), HashSet::from_iter([a, b, d]));
     }
 
     #[gpui::test]

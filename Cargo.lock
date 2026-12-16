@@ -14161,6 +14161,7 @@ dependencies = [
  "itertools 0.14.0",
  "language",
  "log",
+ "lru 0.16.4",
  "lsp",
  "markdown",
  "node_runtime",

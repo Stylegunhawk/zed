@@ -7987,9 +7987,14 @@ impl GitPanel {
         v_flex().flex_1().size_full().overflow_hidden().map(|this| {
             let has_repo = self.active_repository.is_some();
             if has_repo && let Some(graph) = &self.history_graph {
+                // Cached: the panel's own updates (status scans etc.) don't re-render the graph;
+                // it redraws on its own notify, a new size or a window refresh.
+                let graph = graph
+                    .clone()
+                    .cached(gpui::StyleRefinement::default().size_full());
                 return this
                     .child(self.render_history_graph_header(cx))
-                    .child(div().flex_1().min_h_0().child(graph.clone()));
+                    .child(div().flex_1().min_h_0().child(graph));
             }
             match &self.commit_history {
                 _ if !has_repo => {
@@ -8172,9 +8177,17 @@ impl GitPanel {
             GitPanelTab::Changes => {
                 self.set_commit_history(CommitHistory::Loading, cx);
                 self._repo_subscriptions.clear();
+                self.suspend_history_graph(cx);
             }
         }
         cx.notify();
+    }
+
+    /// Stops the History graph's layout work while it is hidden; it catches up when drawn.
+    fn suspend_history_graph(&self, cx: &mut Context<Self>) {
+        if let Some(graph) = &self.history_graph {
+            graph.update(cx, |graph, cx| graph.suspend(cx));
+        }
     }
 
     fn history_graph_enabled(cx: &App) -> bool {
@@ -8233,6 +8246,12 @@ impl GitPanel {
     #[cfg(test)]
     pub(crate) fn history_graph_for_test(&self) -> Option<Entity<crate::git_graph::GitGraph>> {
         self.history_graph.clone()
+    }
+
+    /// Switches to the Changes tab.
+    #[cfg(test)]
+    pub(crate) fn show_changes_tab_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_active_tab(GitPanelTab::Changes, window, cx);
     }
 
     /// Switches to the History tab and returns the Git Graph it shows.
@@ -10515,6 +10534,12 @@ impl editor::Addon for GitPanelAddon {
 }
 
 impl Panel for GitPanel {
+    fn set_active(&mut self, active: bool, _window: &mut Window, cx: &mut Context<Self>) {
+        if !active {
+            self.suspend_history_graph(cx);
+        }
+    }
+
     fn activation_focus_handle(&self, cx: &App) -> FocusHandle {
         let focus_commit_editor = match self.commit_editor_layout {
             CommitEditorLayout::Collapsed => false,
