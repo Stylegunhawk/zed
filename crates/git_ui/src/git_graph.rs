@@ -1557,14 +1557,9 @@ pub struct GitGraph {
     /// has rows to replace them (see `layout_loaded_commits`), so the graph doesn't flash
     /// "Loading".
     reload_pending: bool,
-    /// Redraws when commit details load: the repository reports them with a notify, not an
-    /// event, and a cached view redraws only on its own notify.
-    _repository_observation: Option<Subscription>,
     /// Set by the Git panel while it hides this graph: load events are skipped until the
     /// graph is drawn again, which catches up (see `suspend`).
     suspended: bool,
-    #[cfg(test)]
-    render_count: usize,
 }
 
 impl GitGraph {
@@ -2075,13 +2070,9 @@ impl GitGraph {
             stacked_details: false,
             _layout_task: None,
             reload_pending: false,
-            _repository_observation: None,
             suspended: false,
-            #[cfg(test)]
-            render_count: 0,
         };
 
-        this.observe_repository(cx);
         this.layout_loaded_commits(false, cx);
         this
     }
@@ -2127,9 +2118,6 @@ impl GitGraph {
                 // NOTE: this fixes an loading performance regression
                 if repository.read(cx).scan_id > 1 {
                     self.reload_graph(cx);
-                } else {
-                    // No reload yet, but the HEAD ref chip reads the branch.
-                    cx.notify();
                 }
             }
             RepositoryEvent::StashEntriesChanged if self.log_source == LogSource::All => {
@@ -2948,16 +2936,9 @@ impl GitGraph {
                 .contains_key(&repo_id)
         {
             self.repo_id = repo_id;
-            self.observe_repository(cx);
             self.clear_selection();
             self.invalidate_state(cx);
         }
-    }
-
-    fn observe_repository(&mut self, cx: &mut Context<Self>) {
-        self._repository_observation = self
-            .get_repository(cx)
-            .map(|repository| cx.observe(&repository, |_, _, cx| cx.notify()));
     }
 
     pub fn select_commit_by_sha(&mut self, sha: impl TryInto<Oid>, cx: &mut Context<Self>) {
@@ -4787,10 +4768,6 @@ impl GitGraph {
 
 impl Render for GitGraph {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        #[cfg(test)]
-        {
-            self.render_count += 1;
-        }
         // Drawn again after the Git panel suspended it: lay out what loaded meanwhile.
         if self.suspended {
             self.suspended = false;
@@ -6471,8 +6448,7 @@ mod tests {
                     .lines
                     .iter()
                     .filter(|line| {
-                        line.full_interval.start <= rows.end
-                            && line.full_interval.end >= rows.start
+                        line.full_interval.start <= rows.end && line.full_interval.end >= rows.start
                     })
                     .collect();
                 let actual = graph_data.lines_overlapping(&rows);
@@ -7339,39 +7315,17 @@ mod tests {
         );
     }
 
-    /// The History tab's graph column fits its lanes and keeps that width as the panel grows,
-    /// shrinks with a narrow panel, follows a drag of its divider within limits, keeps a
-    /// dragged width when the panel is resized, and fits the lanes again on a double-click.
-    /// The History tab's graph is cached: Git panel updates don't re-render it, while its
-    /// own changes (commit details arriving from the repository) do.
-    #[gpui::test]
-    async fn test_history_tab_graph_renders_only_when_it_changes(cx: &mut TestAppContext) {
-        let (_workspace, panel, graph, cx) = open_branched_history_tab(cx).await;
-        draw_window(cx);
-        let renders =
-            |cx: &mut gpui::VisualTestContext| graph.read_with(&*cx, |graph, _| graph.render_count);
-        let before = renders(cx);
-
-        panel.update(cx, |_, cx| cx.notify());
-        draw_window(cx);
-        assert_eq!(renders(cx), before, "a Git panel update doesn't re-render the graph");
-
-        let repository = graph
-            .read_with(&*cx, |graph, cx| graph.get_repository(cx))
-            .expect("the graph should have a repository");
-        repository.update(cx, |_, cx| cx.notify());
-        draw_window(cx);
-        assert!(renders(cx) > before, "loaded commit details redraw the graph");
-    }
-
     /// While the History graph is hidden (Changes tab, closed dock) it does no layout work;
     /// shown again, it catches up and keeps its selection.
     #[gpui::test]
     async fn test_history_tab_graph_suspended_while_hidden(cx: &mut TestAppContext) {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
-        fs.insert_tree(Path::new("/project"), json!({ ".git": {}, "file.txt": "content" }))
-            .await;
+        fs.insert_tree(
+            Path::new("/project"),
+            json!({ ".git": {}, "file.txt": "content" }),
+        )
+        .await;
         let [first, second, third, fourth] = [1, 2, 3, 4].map(test_oid);
         set_linear_history(&fs, &[second, first]);
         let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
@@ -7438,7 +7392,12 @@ mod tests {
             .await;
         cx.run_until_parked();
         reload_elsewhere(cx);
-        assert_eq!(shas(cx), vec![second, first], "a hidden graph does no layout work");
+        assert_eq!(
+            shas(cx),
+            vec![second,
+            first],
+            "a hidden graph does no layout work"
+        );
         show_history(cx);
         assert_eq!(shas(cx), vec![third, second, first]);
         assert_eq!(selected(cx), Some(first));
@@ -7463,6 +7422,9 @@ mod tests {
         assert_eq!(selected(cx), Some(first));
     }
 
+    /// The History tab's graph column fits its lanes and keeps that width as the panel grows,
+    /// shrinks with a narrow panel, follows a drag of its divider within limits, keeps a
+    /// dragged width when the panel is resized, and fits the lanes again on a double-click.
     #[gpui::test]
     async fn test_history_tab_graph_column_width(cx: &mut TestAppContext) {
         let (workspace, panel, graph, cx) = open_branched_history_tab(cx).await;
@@ -8070,10 +8032,16 @@ mod tests {
     async fn test_cached_history_is_laid_out_a_chunk_at_a_time(cx: &mut TestAppContext) {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
-        fs.insert_tree(Path::new("/project_a"), json!({ ".git": {}, "file.txt": "content" }))
-            .await;
-        fs.insert_tree(Path::new("/project_b"), json!({ ".git": {}, "other.txt": "content" }))
-            .await;
+        fs.insert_tree(
+            Path::new("/project_a"),
+            json!({ ".git": {}, "file.txt": "content" }),
+        )
+        .await;
+        fs.insert_tree(
+            Path::new("/project_b"),
+            json!({ ".git": {}, "other.txt": "content" }),
+        )
+        .await;
         let commit_count = LAYOUT_CHUNK_SIZE * 2 + 7;
         let mut rng = StdRng::seed_from_u64(42);
         let commits = generate_random_commit_dag(&mut rng, commit_count, false);
@@ -9304,8 +9272,11 @@ mod tests {
     async fn test_table_cells_follow_their_own_column_visibility(cx: &mut TestAppContext) {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
-        fs.insert_tree(Path::new("/project"), json!({ ".git": {}, "file.txt": "content" }))
-            .await;
+        fs.insert_tree(
+            Path::new("/project"),
+            json!({ ".git": {}, "file.txt": "content" }),
+        )
+        .await;
         let commits = [4, 3, 2, 1].map(test_oid);
         set_linear_history(&fs, &commits);
         let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
@@ -9327,9 +9298,9 @@ mod tests {
         });
         cx.run_until_parked();
 
-        // With no remote, each author cell paints CommitAvatar's placeholder, whose background
-        // is element_disabled, so these quads count the author cells built.
-        let disabled = cx.update(|_, cx| cx.theme().colors().element_disabled);
+        // With no remote, each author cell paints CommitAvatar's placeholder: a square, fully
+        // rounded quad with a border. Matched by shape, since the test theme's
+        // element_disabled background is transparent and isn't painted.
         let avatar_quads = |cx: &mut gpui::VisualTestContext| -> usize {
             cx.run_until_parked();
             cx.update(|window, cx| {
@@ -9337,7 +9308,12 @@ mod tests {
                 window
                     .painted_quads()
                     .iter()
-                    .filter(|quad| quad.background.as_solid() == Some(disabled))
+                    .filter(|quad| {
+                        let size = quad.bounds.size;
+                        size.width == size.height
+                            && quad.border_widths.left.0 > 0.
+                            && quad.corner_radii.top_left.0 * 2. >= size.width.0
+                    })
                     .count()
             })
         };
@@ -9347,14 +9323,22 @@ mod tests {
         let shown = avatar_quads(cx);
         git_graph.update(cx, |graph, cx| graph.toggle_column_visibility(author, cx));
         let hidden = avatar_quads(cx);
-        assert_eq!(shown, hidden + commits.len(), "one author cell per row while shown");
+        assert_eq!(
+            shown,
+            hidden + commits.len(),
+            "one author cell per row while shown"
+        );
 
         // Author shown while Commit is hidden: the author cell follows its own column.
         git_graph.update(cx, |graph, cx| {
             graph.toggle_column_visibility(commit, cx);
             graph.toggle_column_visibility(author, cx);
         });
-        assert_eq!(avatar_quads(cx), shown, "a re-shown Author column renders again");
+        assert_eq!(
+            avatar_quads(cx),
+            shown,
+            "a re-shown Author column renders again"
+        );
     }
 
     /// The commit details cache keeps the most recently read entries, evicts the least recently
@@ -9363,8 +9347,11 @@ mod tests {
     async fn test_commit_data_cache_evicts_least_recently_used(cx: &mut TestAppContext) {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
-        fs.insert_tree(Path::new("/project"), json!({ ".git": {}, "file.txt": "content" }))
-            .await;
+        fs.insert_tree(
+            Path::new("/project"),
+            json!({ ".git": {}, "file.txt": "content" }),
+        )
+        .await;
         let [a, b, c, d] = [1, 2, 3, 4].map(test_oid);
         set_linear_history(&fs, &[d, c, b, a]);
         let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
@@ -9385,7 +9372,10 @@ mod tests {
         };
         let loaded = |cx: &mut TestAppContext| -> HashSet<Oid> {
             repository.read_with(cx, |repository, _| {
-                repository.loaded_commit_data_for_test().into_keys().collect()
+                repository
+                    .loaded_commit_data_for_test()
+                    .into_keys()
+                    .collect()
             })
         };
 

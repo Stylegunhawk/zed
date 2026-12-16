@@ -7987,14 +7987,9 @@ impl GitPanel {
         v_flex().flex_1().size_full().overflow_hidden().map(|this| {
             let has_repo = self.active_repository.is_some();
             if has_repo && let Some(graph) = &self.history_graph {
-                // Cached: the panel's own updates (status scans etc.) don't re-render the graph;
-                // it redraws on its own notify, a new size or a window refresh.
-                let graph = graph
-                    .clone()
-                    .cached(gpui::StyleRefinement::default().size_full());
                 return this
                     .child(self.render_history_graph_header(cx))
-                    .child(div().flex_1().min_h_0().child(graph));
+                    .child(div().flex_1().min_h_0().child(graph.clone()));
             }
             match &self.commit_history {
                 _ if !has_repo => {
@@ -8250,7 +8245,11 @@ impl GitPanel {
 
     /// Switches to the Changes tab.
     #[cfg(test)]
-    pub(crate) fn show_changes_tab_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn show_changes_tab_for_test(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.set_active_tab(GitPanelTab::Changes, window, cx);
     }
 

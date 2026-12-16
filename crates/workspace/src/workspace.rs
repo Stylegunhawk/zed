@@ -5277,7 +5277,10 @@ impl Workspace {
                 .active_item()
                 .is_some_and(|item| item.is_terminal(cx))
         };
-        if !last_active.upgrade().is_some_and(|pane| shows_terminal(&pane)) {
+        if !last_active
+            .upgrade()
+            .is_some_and(|pane| shows_terminal(&pane))
+        {
             return last_active;
         }
         self.panes

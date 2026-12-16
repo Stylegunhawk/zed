@@ -477,7 +477,11 @@ mod tests {
             });
             cx.run_until_parked();
             workspace.read_with(cx, |workspace, _| {
-                assert_eq!(workspace.active_pane(), &terminal_pane, "the terminal has focus");
+                assert_eq!(
+                    workspace.active_pane(),
+                    &terminal_pane,
+                    "the terminal has focus"
+                );
             });
         };
         let open = |abs_path: &str, cx: &mut gpui::VisualTestContext| {
