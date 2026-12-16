@@ -9300,7 +9300,8 @@ mod tests {
 
         // With no remote, each author cell paints CommitAvatar's placeholder: a square, fully
         // rounded quad with a border. Matched by shape, since the test theme's
-        // element_disabled background is transparent and isn't painted.
+        // element_disabled background is transparent and isn't painted. The window paints a
+        // rounded border as several strips sharing the quad's bounds, so count distinct bounds.
         let avatar_quads = |cx: &mut gpui::VisualTestContext| -> usize {
             cx.run_until_parked();
             cx.update(|window, cx| {
@@ -9314,7 +9315,9 @@ mod tests {
                             && quad.border_widths.left.0 > 0.
                             && quad.corner_radii.top_left.0 * 2. >= size.width.0
                     })
-                    .count()
+                    .map(|quad| format!("{:?}", quad.bounds))
+                    .collect::<HashSet<_>>()
+                    .len()
             })
         };
         let author = GRAPH_LAYOUT_TABLE_OFFSET + 2;
