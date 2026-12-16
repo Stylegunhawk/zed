@@ -406,6 +406,141 @@ mod tests {
         assert_eq!(target_pane(&split_terminal, cx), Some(editor_pane));
     }
 
+    /// Files opened without a target pane (file finder, project panel) skip a split pane that
+    /// shows a terminal, even while the terminal has focus, unless `fork_features` turns it off.
+    #[gpui::test]
+    async fn test_files_open_outside_terminal_pane(app_cx: &mut TestAppContext) {
+        use gpui::{UpdateGlobal as _, VisualContext as _};
+
+        let fs = app_cx.update(AppState::test).fs.as_fake().clone();
+        app_cx.update(|cx| {
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        fs.insert_tree(
+            path!("/root"),
+            json!({ "a.txt": "", "b.txt": "", "c.txt": "", "d.txt": "" }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [Path::new(path!("/root"))], app_cx).await;
+        let (multi_workspace, cx) = app_cx
+            .add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let editor_pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+
+        let terminal = cx.new(|cx| {
+            TerminalBuilder::new_display_only(
+                CursorShape::default(),
+                AlternateScroll::On,
+                None,
+                0,
+                cx.background_executor(),
+                PathStyle::local(),
+            )
+            .subscribe(cx)
+        });
+        let terminal_view = cx.new_window_entity(|window, cx| {
+            TerminalView::new(
+                terminal,
+                workspace.downgrade(),
+                None,
+                project.downgrade(),
+                window,
+                cx,
+            )
+        });
+        let terminal_pane = workspace.update_in(cx, |workspace, window, cx| {
+            let terminal_pane = workspace.split_pane(
+                editor_pane.clone(),
+                workspace::SplitDirection::Down,
+                window,
+                cx,
+            );
+            workspace.add_item(
+                terminal_pane.clone(),
+                Box::new(terminal_view.clone()),
+                None,
+                true,
+                true,
+                window,
+                cx,
+            );
+            terminal_pane
+        });
+
+        let focus_terminal = |cx: &mut gpui::VisualTestContext| {
+            terminal_pane.update_in(cx, |pane, window, cx| {
+                let index = pane
+                    .index_for_item(&terminal_view)
+                    .expect("the terminal stays in its pane");
+                pane.activate_item(index, true, true, window, cx);
+            });
+            cx.run_until_parked();
+            workspace.read_with(cx, |workspace, _| {
+                assert_eq!(workspace.active_pane(), &terminal_pane, "the terminal has focus");
+            });
+        };
+        let open = |abs_path: &str, cx: &mut gpui::VisualTestContext| {
+            let project_path = project
+                .read_with(cx, |project, cx| project.find_project_path(abs_path, cx))
+                .expect("the file is in the project");
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.open_path(project_path, None, true, window, cx)
+            })
+        };
+        let pane_of = |item: &dyn workspace::item::ItemHandle, cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| workspace.pane_for(item))
+        };
+        let set_fork_features = |enabled: bool, feature: bool, cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| {
+                settings::SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |content| {
+                        let features = content.fork_features.get_or_insert_default();
+                        features.enabled = Some(enabled);
+                        features.open_files_outside_terminal_panes = Some(feature);
+                    });
+                });
+            });
+        };
+
+        // The editor pane starts empty and still takes the file.
+        focus_terminal(cx);
+        let item = open(path!("/root/a.txt"), cx).await.unwrap();
+        assert_eq!(pane_of(item.as_ref(), cx), Some(editor_pane.clone()));
+        assert_eq!(terminal_pane.read_with(cx, |pane, _| pane.items_len()), 1);
+
+        // Opening in a split splits the editor pane, never the terminal's.
+        focus_terminal(cx);
+        let item = workspace
+            .update_in(cx, |workspace, window, cx| {
+                let project_path = project
+                    .read(cx)
+                    .find_project_path(path!("/root/b.txt"), cx)
+                    .unwrap();
+                workspace.split_path_preview(project_path, false, None, window, cx)
+            })
+            .await
+            .unwrap();
+        let split_pane = pane_of(item.as_ref(), cx).expect("the file has a pane");
+        assert_ne!(split_pane, terminal_pane);
+        assert_eq!(terminal_pane.read_with(cx, |pane, _| pane.items_len()), 1);
+
+        // Off brings back Zed's own behavior: the file opens next to the terminal.
+        set_fork_features(true, false, cx);
+        focus_terminal(cx);
+        let item = open(path!("/root/c.txt"), cx).await.unwrap();
+        assert_eq!(pane_of(item.as_ref(), cx), Some(terminal_pane.clone()));
+
+        set_fork_features(false, true, cx);
+        focus_terminal(cx);
+        let item = open(path!("/root/d.txt"), cx).await.unwrap();
+        assert_eq!(
+            pane_of(item.as_ref(), cx),
+            Some(terminal_pane.clone()),
+            "the master switch turns it off"
+        );
+    }
+
     async fn test_path_like_simple(
         test_path_like: &mut impl AsyncFnMut(
             HoveredWord,

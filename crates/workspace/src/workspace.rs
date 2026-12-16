@@ -5260,6 +5260,40 @@ impl Workspace {
         self.open_path_preview(path, pane, focus_item, false, true, window, cx)
     }
 
+    /// The pane that opens a file when the caller names none: the last active center pane or,
+    /// when that pane shows a terminal, the most recently used center pane that doesn't.
+    fn pane_for_opening_files(&self, cx: &App) -> WeakEntity<Pane> {
+        let last_active = self.last_active_center_pane.clone().unwrap_or_else(|| {
+            self.panes
+                .first()
+                .expect("There must be an active pane")
+                .downgrade()
+        });
+        if !settings::ForkFeaturesSettings::get_global(cx).open_files_outside_terminal_panes() {
+            return last_active;
+        }
+        let shows_terminal = |pane: &Entity<Pane>| {
+            pane.read(cx)
+                .active_item()
+                .is_some_and(|item| item.is_terminal(cx))
+        };
+        if !last_active.upgrade().is_some_and(|pane| shows_terminal(&pane)) {
+            return last_active;
+        }
+        self.panes
+            .iter()
+            .filter(|pane| !shows_terminal(pane))
+            .max_by_key(|pane| {
+                pane.read(cx)
+                    .activation_history()
+                    .iter()
+                    .map(|entry| entry.timestamp)
+                    .max()
+            })
+            .map(|pane| pane.downgrade())
+            .unwrap_or(last_active)
+    }
+
     pub fn open_path_preview(
         &mut self,
         path: impl Into<ProjectPath>,
@@ -5271,14 +5305,7 @@ impl Workspace {
         cx: &mut App,
     ) -> Task<anyhow::Result<Box<dyn ItemHandle>>> {
         let reveal_if_open = pane.is_none() && WorkspaceSettings::get_global(cx).reveal_if_open;
-        let requested_pane = pane.unwrap_or_else(|| {
-            self.last_active_center_pane.clone().unwrap_or_else(|| {
-                self.panes
-                    .first()
-                    .expect("There must be an active pane")
-                    .downgrade()
-            })
-        });
+        let requested_pane = pane.unwrap_or_else(|| self.pane_for_opening_files(cx));
 
         let workspace = self.weak_self.clone();
         let project_path = path.into();
@@ -5481,12 +5508,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<anyhow::Result<Box<dyn ItemHandle>>> {
-        let pane = self.last_active_center_pane.clone().unwrap_or_else(|| {
-            self.panes
-                .first()
-                .expect("There must be an active pane")
-                .downgrade()
-        });
+        let pane = self.pane_for_opening_files(cx);
 
         if let Member::Pane(center_pane) = &self.center.root
             && center_pane.read(cx).items_len() == 0

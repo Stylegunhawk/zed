@@ -264,6 +264,11 @@ pub trait Item: Focusable + EventEmitter<Self::Event> + Render + Sized {
     fn can_split(&self) -> bool {
         false
     }
+
+    /// Terminals return true, so files opened without a target pane skip a pane that shows one.
+    fn is_terminal(&self) -> bool {
+        false
+    }
     fn clone_on_split(
         &self,
         workspace_id: Option<WorkspaceId>,
@@ -508,6 +513,7 @@ pub trait ItemHandle: 'static + Send {
     fn buffer_kind(&self, cx: &App) -> ItemBufferKind;
     fn boxed_clone(&self) -> Box<dyn ItemHandle>;
     fn can_split(&self, cx: &App) -> bool;
+    fn is_terminal(&self, cx: &App) -> bool;
     fn clone_on_split(
         &self,
         workspace_id: Option<WorkspaceId>,
@@ -743,6 +749,10 @@ impl<T: Item> ItemHandle for Entity<T> {
 
     fn can_split(&self, cx: &App) -> bool {
         self.read(cx).can_split()
+    }
+
+    fn is_terminal(&self, cx: &App) -> bool {
+        self.read(cx).is_terminal()
     }
 
     fn clone_on_split(

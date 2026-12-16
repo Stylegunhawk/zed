@@ -3092,6 +3092,10 @@
     // Open files clicked in a terminal tab that sits in a split beside an
     // editor in that editor's pane. When off, they open next to the terminal.
     "terminal_opens_files_in_editor_pane": true,
+    // Open files from the file finder, project panel and other places that
+    // name no pane in the last used pane that isn't showing a terminal. When
+    // off, they open in the last focused pane, even next to a terminal.
+    "open_files_outside_terminal_panes": true,
   },
 
   // Configuration for developer-oriented instrumentation tools that can be

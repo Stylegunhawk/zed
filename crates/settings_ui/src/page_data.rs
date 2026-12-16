@@ -84,7 +84,7 @@ pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
 }
 
 fn fork_features_page() -> SettingsPage {
-    fn fork_features_section() -> [SettingsPageItem; 4] {
+    fn fork_features_section() -> [SettingsPageItem; 5] {
         [
             SettingsPageItem::SectionHeader("Fork Features"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -147,6 +147,29 @@ fn fork_features_page() -> SettingsPage {
                             .fork_features
                             .get_or_insert_default()
                             .terminal_opens_files_in_editor_pane = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Open Files Outside Terminal Panes",
+                description: "Open files from the file finder, project panel and similar in the last used pane that isn't showing a terminal. Needs Enabled on.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("fork_features.open_files_outside_terminal_panes"),
+                    pick: |settings_content| {
+                        settings_content
+                            .fork_features
+                            .as_ref()?
+                            .open_files_outside_terminal_panes
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .fork_features
+                            .get_or_insert_default()
+                            .open_files_outside_terminal_panes = value;
                     },
                 }),
                 metadata: None,

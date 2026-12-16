@@ -361,6 +361,12 @@ pub struct ForkFeaturesSettingsContent {
     ///
     /// Default: true
     pub terminal_opens_files_in_editor_pane: Option<bool>,
+    /// Open files from the file finder, project panel and other places that name no pane in
+    /// the last used pane that isn't showing a terminal, so a terminal split below an editor
+    /// doesn't collect them. When off, they open in the last focused pane, terminal or not.
+    ///
+    /// Default: true
+    pub open_files_outside_terminal_panes: Option<bool>,
 }
 
 /// Configuration for developer-oriented instrumentation tools that collect

@@ -7,6 +7,7 @@ pub struct ForkFeaturesSettings {
     pub enabled: bool,
     history_graph: bool,
     terminal_opens_files_in_editor_pane: bool,
+    open_files_outside_terminal_panes: bool,
 }
 
 impl ForkFeaturesSettings {
@@ -19,6 +20,11 @@ impl ForkFeaturesSettings {
     pub fn terminal_opens_files_in_editor_pane(&self) -> bool {
         self.enabled && self.terminal_opens_files_in_editor_pane
     }
+
+    /// Whether files opened without a target pane skip a pane that shows a terminal.
+    pub fn open_files_outside_terminal_panes(&self) -> bool {
+        self.enabled && self.open_files_outside_terminal_panes
+    }
 }
 
 impl Settings for ForkFeaturesSettings {
@@ -29,6 +35,9 @@ impl Settings for ForkFeaturesSettings {
             history_graph: fork_features.history_graph.unwrap(),
             terminal_opens_files_in_editor_pane: fork_features
                 .terminal_opens_files_in_editor_pane
+                .unwrap(),
+            open_files_outside_terminal_panes: fork_features
+                .open_files_outside_terminal_panes
                 .unwrap(),
         }
     }
